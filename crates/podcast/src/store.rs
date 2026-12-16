@@ -12,6 +12,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 
+use crate::feed::ParsedFeed;
+
 pub const DB_FILE: &str = "podcasts.db";
 pub const SCHEMA_VERSION: i64 = 1;
 
@@ -137,6 +139,188 @@ impl Store {
             )
             .optional()?;
         Ok(found)
+    }
+
+    /// Write the feed body bytes and validators.
+    pub fn put_feed_cache(
+        &self,
+        feed_url: &str,
+        etag: Option<&str>,
+        last_modified: Option<&str>,
+        body: &[u8],
+        fetched_at: i64,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO feed_cache (feed_url, etag, last_modified, xml_data, body, fetched_at)
+             VALUES (?1, ?2, ?3, NULL, ?4, ?5)
+             ON CONFLICT(feed_url) DO UPDATE SET
+                 etag = excluded.etag,
+                 last_modified = excluded.last_modified,
+                 xml_data = NULL,
+                 body = excluded.body,
+                 fetched_at = excluded.fetched_at",
+            rusqlite::params![feed_url, etag, last_modified, body, fetched_at],
+        )?;
+        Ok(())
+    }
+
+    /// Store the show row and replace its episode rows after a feed parse.
+    /// Downloaded rows keep their path and are never deleted here.
+    pub fn save_feed(
+        &self,
+        feed_url: &str,
+        feed: &ParsedFeed,
+        current_url: Option<&str>,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let key = show_key(feed_url);
+        let now = now_unix();
+
+        tx.execute(
+            "INSERT INTO shows (feed_url, title, author, artwork, genre, episode_count,
+                                cached_at, show_key, current_url, podcast_guid)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(feed_url) DO UPDATE SET
+                 title = excluded.title,
+                 author = excluded.author,
+                 artwork = excluded.artwork,
+                 genre = excluded.genre,
+                 episode_count = excluded.episode_count,
+                 cached_at = excluded.cached_at,
+                 show_key = excluded.show_key,
+                 current_url = COALESCE(excluded.current_url, shows.current_url),
+                 podcast_guid = COALESCE(excluded.podcast_guid, shows.podcast_guid)",
+            rusqlite::params![
+                feed_url,
+                feed.title,
+                feed.author,
+                feed.artwork,
+                feed.genre,
+                feed.episodes.len() as i64,
+                now,
+                key,
+                current_url,
+                feed.podcast_guid
+            ],
+        )?;
+        tx.execute(
+            "UPDATE subscriptions SET
+                 current_url = COALESCE(?1, current_url),
+                 podcast_guid = COALESCE(?2, podcast_guid),
+                 show_key = ?3
+             WHERE feed_url = ?4",
+            rusqlite::params![current_url, feed.podcast_guid, key, feed_url],
+        )?;
+
+        let artist = if feed.author.is_empty() {
+            feed.title.as_str()
+        } else {
+            feed.author.as_str()
+        };
+        {
+            let mut upsert = tx.prepare(
+                "INSERT INTO episodes (
+                     key, show_key, guid, title, artist, album, genre, published,
+                     published_at, year, season, episode_no, duration_ms, codec,
+                     bitrate_kbps, enclosure_url, length, page_url, art_url, chapters,
+                     summary, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                         ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
+                 ON CONFLICT(key) DO UPDATE SET
+                     show_key = excluded.show_key,
+                     guid = excluded.guid,
+                     title = excluded.title,
+                     artist = excluded.artist,
+                     album = excluded.album,
+                     genre = excluded.genre,
+                     published = excluded.published,
+                     published_at = excluded.published_at,
+                     year = excluded.year,
+                     season = excluded.season,
+                     episode_no = excluded.episode_no,
+                     duration_ms = excluded.duration_ms,
+                     codec = excluded.codec,
+                     bitrate_kbps = excluded.bitrate_kbps,
+                     enclosure_url = excluded.enclosure_url,
+                     length = excluded.length,
+                     page_url = excluded.page_url,
+                     art_url = excluded.art_url,
+                     chapters = excluded.chapters,
+                     summary = excluded.summary,
+                     updated_at = excluded.updated_at",
+            )?;
+            for ep in &feed.episodes {
+                let chapters: Vec<serde_json::Value> = ep
+                    .chapters
+                    .iter()
+                    .map(|c| {
+                        serde_json::json!({"start_ms": c.start_ms, "title": c.title})
+                    })
+                    .collect();
+                let chapters_json = serde_json::to_string(&chapters).unwrap_or_else(|_| "[]".to_string());
+                upsert.execute(rusqlite::params![
+                    ep.key,
+                    key,
+                    ep.guid,
+                    ep.title,
+                    artist,
+                    feed.title,
+                    feed.genre,
+                    ep.published,
+                    ep.published_at,
+                    ep.year,
+                    ep.season,
+                    ep.episode_no,
+                    ep.duration_ms,
+                    ep.codec,
+                    ep.bitrate_kbps,
+                    ep.audio_url,
+                    ep.length,
+                    ep.page_url,
+                    ep.art_url,
+                    chapters_json,
+                    ep.summary,
+                    now
+                ])?;
+            }
+        }
+
+        // Delete episodes this show no longer lists, except downloaded files.
+        let keep: std::collections::HashSet<&str> =
+            feed.episodes.iter().map(|ep| ep.key.as_str()).collect();
+        let stale: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT key FROM episodes
+                 WHERE show_key = ?1 AND downloaded_path IS NULL",
+            )?;
+            stmt.query_map([&key], |row| row.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        for stale_key in stale {
+            if !keep.contains(stale_key.as_str()) {
+                tx.execute("DELETE FROM episodes WHERE key = ?1", [stale_key])?;
+            }
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Episode keys stored for a show, newest first.
+    pub fn episode_keys(&self, show_key: &str) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT key FROM episodes WHERE show_key = ?1
+             ORDER BY COALESCE(published_at, 0) DESC, key ASC",
+        )?;
+        let rows = stmt.query_map([show_key], |row| row.get::<_, String>(0))?;
+        let mut keys = Vec::new();
+        for row in rows {
+            keys.push(row?);
+        }
+        Ok(keys)
     }
 
     /// Stored feed body bytes and validators, if cached.
