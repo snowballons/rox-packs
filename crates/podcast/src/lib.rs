@@ -1,5 +1,7 @@
 //! Rox podcast plugin core: wire protocol, handlers, and storage.
 
+pub mod feed;
 pub mod handlers;
+pub mod keys;
 pub mod store;
 pub mod wire;
