@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use crate::feed::ParsedFeed;
 
 pub const DB_FILE: &str = "podcasts.db";
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// First 24 hex characters of SHA-256 of the UTF-8 text.
 pub fn short_hash(text: &str) -> String {
@@ -180,8 +180,8 @@ impl Store {
 
         tx.execute(
             "INSERT INTO shows (feed_url, title, author, artwork, genre, episode_count,
-                                cached_at, show_key, current_url, podcast_guid)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                                cached_at, show_key, current_url, podcast_guid, link)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(feed_url) DO UPDATE SET
                  title = excluded.title,
                  author = excluded.author,
@@ -191,7 +191,8 @@ impl Store {
                  cached_at = excluded.cached_at,
                  show_key = excluded.show_key,
                  current_url = COALESCE(excluded.current_url, shows.current_url),
-                 podcast_guid = COALESCE(excluded.podcast_guid, shows.podcast_guid)",
+                 podcast_guid = COALESCE(excluded.podcast_guid, shows.podcast_guid),
+                 link = COALESCE(NULLIF(excluded.link, ''), shows.link)",
             rusqlite::params![
                 feed_url,
                 feed.title,
@@ -202,7 +203,8 @@ impl Store {
                 now,
                 key,
                 current_url,
-                feed.podcast_guid
+                feed.podcast_guid,
+                feed.link
             ],
         )?;
         tx.execute(
@@ -213,8 +215,9 @@ impl Store {
                  genre = ?4,
                  current_url = COALESCE(?5, current_url),
                  podcast_guid = COALESCE(?6, podcast_guid),
-                 show_key = ?7
-             WHERE feed_url = ?8",
+                 show_key = ?7,
+                 link = COALESCE(NULLIF(?8, ''), link)
+             WHERE feed_url = ?9",
             rusqlite::params![
                 feed.title,
                 feed.author,
@@ -223,6 +226,7 @@ impl Store {
                 current_url,
                 feed.podcast_guid,
                 key,
+                feed.link,
                 feed_url
             ],
         )?;
@@ -323,6 +327,175 @@ impl Store {
         Ok(())
     }
 
+    /// Store show metadata from the directory without touching episodes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cache_show(
+        &self,
+        feed_url: &str,
+        title: &str,
+        author: &str,
+        artwork: &str,
+        genre: &str,
+        link: Option<&str>,
+        episode_count: Option<i64>,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let key = show_key(feed_url);
+        let now = now_unix();
+        conn.execute(
+            "INSERT INTO shows (feed_url, title, author, artwork, genre, episode_count,
+                                cached_at, show_key, link)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(feed_url) DO UPDATE SET
+                 title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE shows.title END,
+                 author = CASE WHEN excluded.author <> '' THEN excluded.author ELSE shows.author END,
+                 artwork = CASE WHEN excluded.artwork <> '' THEN excluded.artwork ELSE shows.artwork END,
+                 genre = CASE WHEN excluded.genre <> '' THEN excluded.genre ELSE shows.genre END,
+                 episode_count = COALESCE(excluded.episode_count, shows.episode_count),
+                 cached_at = excluded.cached_at,
+                 show_key = excluded.show_key,
+                 link = COALESCE(NULLIF(excluded.link, ''), shows.link)",
+            rusqlite::params![
+                feed_url.trim(),
+                title,
+                author,
+                artwork,
+                genre,
+                episode_count,
+                now,
+                key,
+                link
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Subscribe a feed URL. Keeps an existing subscription date.
+    pub fn add_subscription(
+        &self,
+        feed_url: &str,
+        title: &str,
+        author: &str,
+        artwork: &str,
+        genre: &str,
+        link: Option<&str>,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let key = show_key(feed_url);
+        let now = now_unix();
+        conn.execute(
+            "INSERT INTO subscriptions (feed_url, title, author, artwork, genre, subscribed_at, show_key, link)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(feed_url) DO UPDATE SET
+                 title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE subscriptions.title END,
+                 author = CASE WHEN excluded.author <> '' THEN excluded.author ELSE subscriptions.author END,
+                 artwork = CASE WHEN excluded.artwork <> '' THEN excluded.artwork ELSE subscriptions.artwork END,
+                 genre = CASE WHEN excluded.genre <> '' THEN excluded.genre ELSE subscriptions.genre END,
+                 show_key = excluded.show_key,
+                 link = COALESCE(NULLIF(excluded.link, ''), subscriptions.link)",
+            rusqlite::params![
+                feed_url.trim(),
+                title,
+                author,
+                artwork,
+                genre,
+                now,
+                key,
+                link
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO shows (feed_url, title, author, artwork, genre, cached_at, show_key, link)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(feed_url) DO UPDATE SET
+                 title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE shows.title END,
+                 author = CASE WHEN excluded.author <> '' THEN excluded.author ELSE shows.author END,
+                 artwork = CASE WHEN excluded.artwork <> '' THEN excluded.artwork ELSE shows.artwork END,
+                 genre = CASE WHEN excluded.genre <> '' THEN excluded.genre ELSE shows.genre END,
+                 cached_at = excluded.cached_at,
+                 show_key = excluded.show_key,
+                 link = COALESCE(NULLIF(excluded.link, ''), shows.link)",
+            rusqlite::params![feed_url.trim(), title, author, artwork, genre, now, key, link],
+        )?;
+        Ok(())
+    }
+
+    /// Remove the subscription for this show key. The `shows` row stays.
+    pub fn remove_subscription_by_key(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let feed_url: Option<String> = conn
+            .query_row(
+                "SELECT feed_url FROM subscriptions WHERE show_key = ?1 LIMIT 1",
+                [key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(url) = &feed_url {
+            conn.execute("DELETE FROM subscriptions WHERE feed_url = ?1", [url])?;
+        }
+        Ok(feed_url)
+    }
+
+    /// Find an existing show by original feed URL or current URL.
+    pub fn find_show_by_url(&self, url: &str) -> Result<Option<(String, String)>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let trimmed = url.trim();
+        let found = conn
+            .query_row(
+                "SELECT feed_url, show_key FROM shows
+                 WHERE feed_url = ?1 OR current_url = ?1
+                 UNION ALL
+                 SELECT feed_url, show_key FROM subscriptions
+                 WHERE feed_url = ?1 OR current_url = ?1
+                 LIMIT 1",
+                [trimmed],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        Ok(found)
+    }
+
+    /// Stored page link for a show, from `shows` or `subscriptions`.
+    pub fn show_link(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let link: Option<String> = conn
+            .query_row(
+                "SELECT link FROM shows WHERE show_key = ?1 AND link IS NOT NULL AND link <> ''
+                 UNION ALL
+                 SELECT link FROM subscriptions WHERE show_key = ?1 AND link IS NOT NULL AND link <> ''
+                 LIMIT 1",
+                [key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(link)
+    }
+
+    /// Cached charts JSON and fetch time for a country.
+    pub fn charts(&self, country: &str) -> Result<Option<(i64, String)>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let found = conn
+            .query_row(
+                "SELECT fetched_at, shows FROM charts WHERE country = ?1",
+                [country],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        Ok(found)
+    }
+
+    pub fn put_charts(&self, country: &str, fetched_at: i64, shows_json: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO charts (country, fetched_at, shows) VALUES (?1, ?2, ?3)
+             ON CONFLICT(country) DO UPDATE SET
+                 fetched_at = excluded.fetched_at,
+                 shows = excluded.shows",
+            rusqlite::params![country, fetched_at, shows_json],
+        )?;
+        Ok(())
+    }
+
     /// Episode keys stored for a show, newest first.
     pub fn episode_keys(&self, show_key: &str) -> Result<Vec<String>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
@@ -397,6 +570,19 @@ impl Store {
             .query_row(
                 "SELECT 1 FROM subscriptions WHERE feed_url = ?1 LIMIT 1",
                 [feed_url],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// Whether the show key is a current subscription.
+    pub fn is_subscribed_key(&self, key: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM subscriptions WHERE show_key = ?1 LIMIT 1",
+                [key],
                 |row| row.get(0),
             )
             .optional()?;
@@ -561,7 +747,7 @@ fn add_column_if_missing(conn: &Connection, table: &str, column: &str, decl: &st
 
 fn migrate(conn: &mut Connection) -> Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version >= SCHEMA_VERSION {
+    if version > SCHEMA_VERSION {
         return Ok(());
     }
 
@@ -600,6 +786,7 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         add_column_if_missing(&tx, table, "show_key", "TEXT")?;
         add_column_if_missing(&tx, table, "current_url", "TEXT")?;
         add_column_if_missing(&tx, table, "podcast_guid", "TEXT")?;
+        add_column_if_missing(&tx, table, "link", "TEXT")?;
     }
     add_column_if_missing(&tx, "feed_cache", "body", "BLOB")?;
 

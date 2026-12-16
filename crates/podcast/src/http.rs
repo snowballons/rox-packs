@@ -468,16 +468,19 @@ pub(crate) mod test_server {
     }
 
     pub fn response(status: &str, headers: &[(&str, &str)], body: &str) -> Vec<u8> {
-        let mut out = format!("HTTP/1.1 {status}\r\n");
+        response_bytes(status, headers, body.as_bytes())
+    }
+
+    pub fn response_bytes(status: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
+        let mut out = format!("HTTP/1.1 {status}\r\n").into_bytes();
         for (name, value) in headers {
-            out.push_str(&format!("{name}: {value}\r\n"));
+            out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
         }
-        out.push_str(&format!(
-            "Content-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        ));
-        out.push_str(body);
-        out.into_bytes()
+        out.extend_from_slice(
+            format!("Content-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes(),
+        );
+        out.extend_from_slice(body);
+        out
     }
 }
 

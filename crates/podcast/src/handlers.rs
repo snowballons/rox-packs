@@ -6,11 +6,12 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::feed::ParseOptions;
-use crate::http::HttpClient;
+use crate::directory::{self, DirectoryShow};
+use crate::feed::{self, ParseOptions};
+use crate::http::{self, HttpClient, RequestOptions};
 use crate::keys;
 use crate::refresh::{FeedRefresher, RefreshSource};
-use crate::store::{EpisodeRow, ShowSummary, Store, StoreError};
+use crate::store::{EpisodeRow, ShowSummary, Store, StoreError, now_unix};
 use crate::stream::{self, StreamRegistry};
 use crate::wire::{self, Features, RpcFailure, TrackInput};
 
@@ -29,6 +30,27 @@ pub const OPEN_REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
 
 const SHOW_PAGE_SIZE: usize = wire::PAGE_SIZE;
 const HOME_SHELF: usize = 12;
+const CHARTS_TTL_SECS: i64 = 3600;
+const DIRECTORY_TIMEOUT: Duration = Duration::from_secs(6);
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(9);
+const COVER_TIMEOUT: Duration = Duration::from_secs(8);
+const COVER_MAX_BYTES: usize = 700 * 1024;
+
+/// Directory endpoints. Tests point these at a local server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectoryEndpoints {
+    pub itunes: String,
+    pub charts: String,
+}
+
+impl Default for DirectoryEndpoints {
+    fn default() -> Self {
+        Self {
+            itunes: "https://itunes.apple.com".to_string(),
+            charts: "https://rss.marketingtools.apple.com".to_string(),
+        }
+    }
+}
 
 const EMPTY_SUBSCRIPTIONS_NOTICE: &str = "No subscriptions yet. Subscribe from a show, or use Add Podcast by RSS URL. Turn on Keep in the Library to copy episodes into the library.";
 const CACHED_EPISODES_NOTICE: &str = "Could not refresh this feed. Showing cached episodes.";
@@ -70,6 +92,7 @@ pub struct Runtime {
     pub refresher: Arc<FeedRefresher>,
     pub http: HttpClient,
     pub streams: Arc<Mutex<StreamRegistry>>,
+    pub directory: DirectoryEndpoints,
     pub ready: bool,
 }
 
@@ -85,6 +108,7 @@ impl Default for Runtime {
             refresher: Arc::new(FeedRefresher::new()),
             http: HttpClient::new(),
             streams: Arc::new(Mutex::new(StreamRegistry::default())),
+            directory: DirectoryEndpoints::default(),
             ready: false,
         }
     }
@@ -113,6 +137,7 @@ struct State {
     refresher: Arc<FeedRefresher>,
     http: HttpClient,
     streams: Arc<Mutex<StreamRegistry>>,
+    directory: DirectoryEndpoints,
 }
 
 fn snapshot(runtime: &Mutex<Runtime>) -> Result<State, RpcFailure> {
@@ -131,6 +156,7 @@ fn snapshot(runtime: &Mutex<Runtime>) -> Result<State, RpcFailure> {
         refresher: Arc::clone(&guard.refresher),
         http: guard.http.clone(),
         streams: Arc::clone(&guard.streams),
+        directory: guard.directory.clone(),
     })
 }
 
@@ -225,6 +251,7 @@ fn hello(runtime: &mut Runtime, params: &Value) -> Result<Value, RpcFailure> {
     runtime.refresher = Arc::new(FeedRefresher::new());
     runtime.http = HttpClient::new();
     runtime.streams = Arc::new(Mutex::new(StreamRegistry::default()));
+    runtime.directory = DirectoryEndpoints::default();
     runtime.ready = true;
 
     Ok(json!({
@@ -340,13 +367,85 @@ fn is_first_page(value: Option<&Value>) -> bool {
     matches!(value, None | Some(Value::Null))
 }
 
+fn directory_show_node(state: &State, show: &DirectoryShow, subscribed: bool) -> Value {
+    let id = keys::show_id(&show.feed_url);
+    let flags: Vec<&str> = if subscribed {
+        vec!["subscribed"]
+    } else {
+        Vec::new()
+    };
+    wire::node_entry(
+        &state.features,
+        &id,
+        &show.title,
+        &show.author,
+        true,
+        Some("album"),
+        Some(&id),
+        Some(&flags),
+        false,
+    )
+}
+
+fn cache_directory_show(state: &State, show: &DirectoryShow) -> Result<(), RpcFailure> {
+    state
+        .store
+        .cache_show(
+            &show.feed_url,
+            &show.title,
+            &show.author,
+            &show.artwork,
+            &show.genre,
+            show.link.as_deref(),
+            show.episode_count,
+        )
+        .map_err(storage)
+}
+
+/// Charts for the configured country, using the SQLite cache while fresh.
+/// A failed fetch falls back to a stale cache when one exists.
+fn load_charts(state: &State) -> Result<Vec<DirectoryShow>, RpcFailure> {
+    let country = state.config.country.as_str();
+    let cached = state.store.charts(country).map_err(storage)?;
+    if let Some((fetched_at, json)) = &cached
+        && now_unix().saturating_sub(*fetched_at) < CHARTS_TTL_SECS
+        && let Some(shows) = directory::charts_from_json(json)
+    {
+        return Ok(shows);
+    }
+    match directory::apple_top_charts(
+        &state.http,
+        &state.directory.itunes,
+        &state.directory.charts,
+        country,
+        DIRECTORY_TIMEOUT,
+    ) {
+        Ok(shows) => {
+            for show in &shows {
+                let _ = cache_directory_show(state, show);
+            }
+            let json = directory::charts_to_json(&shows);
+            let _ = state.store.put_charts(country, now_unix(), &json);
+            Ok(shows)
+        }
+        Err(error) => {
+            if let Some((_, json)) = cached
+                && let Some(shows) = directory::charts_from_json(&json)
+            {
+                return Ok(shows);
+            }
+            Err(RpcFailure::failure(error))
+        }
+    }
+}
+
 fn browse_roots(state: &State) -> Value {
     let entries = vec![
         wire::node_entry(
             &state.features,
             "home",
             "Home",
-            "Your subscriptions",
+            "Top charts & subscriptions",
             false,
             Some("folder"),
             None,
@@ -364,18 +463,129 @@ fn browse_roots(state: &State) -> Value {
             None,
             false,
         ),
+        wire::node_entry(
+            &state.features,
+            "charts",
+            "Top Charts",
+            &format!("Top shows in {}", state.config.country.to_ascii_uppercase()),
+            false,
+            Some("folder"),
+            None,
+            None,
+            false,
+        ),
+        wire::node_entry(
+            &state.features,
+            "categories",
+            "Categories",
+            "Browse by genre",
+            false,
+            Some("folder"),
+            None,
+            None,
+            false,
+        ),
     ];
     wire::page(&state.features, entries, None, None, &[], None, &[])
 }
 
 fn browse_home(state: &State) -> Result<Value, RpcFailure> {
     let subs = state.store.subscriptions().map_err(storage)?;
-    let nodes: Vec<Value> = subs
+    let sub_nodes: Vec<Value> = subs
         .iter()
         .take(HOME_SHELF)
         .map(|show| show_node(state, show, true))
         .collect();
-    let entries = wire::section(&state.features, "Subscribed Podcasts", nodes, true);
+    let mut entries = wire::section(&state.features, "Subscribed Podcasts", sub_nodes, true);
+
+    // A slow or failed charts call drops the shelf; subscriptions stay.
+    if let Ok(shows) = load_charts(state) {
+        let top_nodes: Vec<Value> = shows
+            .iter()
+            .take(HOME_SHELF)
+            .map(|show| {
+                let subscribed = state.store.is_subscribed(&show.feed_url).unwrap_or(false);
+                directory_show_node(state, show, subscribed)
+            })
+            .collect();
+        let heading = format!(
+            "Top Charts ({})",
+            state.config.country.to_ascii_uppercase()
+        );
+        entries.extend(wire::section(&state.features, &heading, top_nodes, true));
+    }
+    Ok(wire::page(
+        &state.features,
+        entries,
+        None,
+        None,
+        &[],
+        None,
+        &[],
+    ))
+}
+
+fn browse_charts(state: &State) -> Result<Value, RpcFailure> {
+    let shows = load_charts(state)?;
+    let entries: Vec<Value> = shows
+        .iter()
+        .map(|show| {
+            let subscribed = state.store.is_subscribed(&show.feed_url).unwrap_or(false);
+            directory_show_node(state, show, subscribed)
+        })
+        .collect();
+    Ok(wire::page(
+        &state.features,
+        entries,
+        None,
+        None,
+        &[],
+        None,
+        &[],
+    ))
+}
+
+fn browse_categories(state: &State) -> Value {
+    let entries: Vec<Value> = directory::GENRES
+        .iter()
+        .map(|(id, name)| {
+            let node_id = format!("genre:{id}:{name}");
+            wire::node_entry(
+                &state.features,
+                &node_id,
+                name,
+                "Category",
+                false,
+                Some("folder"),
+                None,
+                None,
+                false,
+            )
+        })
+        .collect();
+    wire::page(&state.features, entries, None, None, &[], None, &[])
+}
+
+fn browse_genre(state: &State, rest: &str) -> Result<Value, RpcFailure> {
+    let (genre_id, genre_name) = rest
+        .split_once(':')
+        .ok_or_else(|| RpcFailure::invalid_params(format!("Unknown node: genre:{rest}")))?;
+    let shows = directory::apple_search(
+        &state.http,
+        &state.directory.itunes,
+        genre_name,
+        Some(genre_id),
+        DIRECTORY_TIMEOUT,
+    )
+    .map_err(RpcFailure::failure)?;
+    let entries: Vec<Value> = shows
+        .iter()
+        .map(|show| {
+            let _ = cache_directory_show(state, show);
+            let subscribed = state.store.is_subscribed(&show.feed_url).unwrap_or(false);
+            directory_show_node(state, show, subscribed)
+        })
+        .collect();
     Ok(wire::page(
         &state.features,
         entries,
@@ -516,6 +726,9 @@ fn browse(state: &State, params: &Value) -> Result<Value, RpcFailure> {
         None => Ok(browse_roots(state)),
         Some("home") => browse_home(state),
         Some("subs") => browse_subscriptions(state),
+        Some("charts") => browse_charts(state),
+        Some("categories") => Ok(browse_categories(state)),
+        Some(id) if id.starts_with("genre:") => browse_genre(state, &id[6..]),
         Some(id) => {
             if let Some(show_key) = keys::show_key_of_id(id) {
                 browse_show(state, show_key, params)
@@ -795,6 +1008,421 @@ fn close(state: &State, params: &Value) -> Result<Value, RpcFailure> {
     Ok(Value::Null)
 }
 
+// ---------------------------------------------------------------------------
+// Search
+
+fn summary_from_feed(feed_url: &str, feed: &feed::ParsedFeed) -> ShowSummary {
+    ShowSummary {
+        feed_url: feed_url.to_string(),
+        title: feed.title.clone(),
+        author: feed.author.clone(),
+        artwork: feed.artwork.clone(),
+        genre: feed.genre.clone(),
+    }
+}
+
+/// Resolve an http(s) URL into a cached show: direct feed, HTML alternate
+/// link, or an Apple Podcasts show page.
+fn resolve_url_show(state: &State, raw_url: &str, depth: usize) -> Result<ShowSummary, RpcFailure> {
+    let url = raw_url.trim();
+    http::check_http_url(url)
+        .map_err(|error| RpcFailure::failure(format!("Cannot parse feed URL: {error}")))?;
+
+    if let Some(collection_id) = directory::apple_show_id(url) {
+        let show = directory::apple_lookup(
+            &state.http,
+            &state.directory.itunes,
+            &collection_id,
+            SEARCH_TIMEOUT,
+        )
+        .map_err(|error| RpcFailure::failure(format!("Cannot resolve Apple Podcasts URL: {error}")))?
+        .ok_or_else(|| RpcFailure::failure("Apple Podcasts show not found"))?;
+        cache_directory_show(state, &show)?;
+        return Ok(ShowSummary {
+            feed_url: show.feed_url,
+            title: show.title,
+            author: show.author,
+            artwork: show.artwork,
+            genre: show.genre,
+        });
+    }
+
+    if let Some((feed_url, _key)) = state.store.find_show_by_url(url).map_err(storage)? {
+        let known = state.store.show_by_key(&keys::show_key(&feed_url)).map_err(storage)?;
+        return Ok(known.unwrap_or_else(|| ShowSummary {
+            feed_url,
+            title: String::new(),
+            author: String::new(),
+            artwork: String::new(),
+            genre: String::new(),
+        }));
+    }
+
+    let request = RequestOptions {
+        timeout: SEARCH_TIMEOUT,
+        max_body: feed::MAX_FEED_BODY,
+        ..RequestOptions::default()
+    };
+    let response = state
+        .http
+        .get(url, &request)
+        .map_err(|error| RpcFailure::failure(format!("Cannot parse feed URL: {error}")))?;
+    if response.status != 200 {
+        return Err(RpcFailure::failure(format!(
+            "Cannot parse feed URL: HTTP {}",
+            response.status
+        )));
+    }
+
+    // A redirect may land on a show already stored under its original URL.
+    if response.final_url != url
+        && let Some((feed_url, _key)) = state.store.find_show_by_url(&response.final_url).map_err(storage)?
+    {
+        let known = state.store.show_by_key(&keys::show_key(&feed_url)).map_err(storage)?;
+        if let Some(known) = known {
+            return Ok(known);
+        }
+    }
+
+    if directory::looks_like_html(response.content_type.as_deref(), &response.body) {
+        if depth > 0 {
+            return Err(RpcFailure::failure(
+                "Cannot parse feed URL: HTML page did not point to a feed",
+            ));
+        }
+        let html = String::from_utf8_lossy(&response.body);
+        let alternate = directory::html_alternate_feed(&html, &response.final_url).ok_or_else(|| {
+            RpcFailure::failure("Cannot parse feed URL: page has no RSS alternate link")
+        })?;
+        return resolve_url_show(state, &alternate, depth + 1);
+    }
+
+    let options = state.config.parse_options();
+    let parsed = feed::parse_feed_bytes(
+        &response.body,
+        response.charset().as_deref(),
+        url,
+        &options,
+    )
+    .map_err(|error| RpcFailure::failure(format!("Cannot parse feed URL: {error}")))?;
+
+    let feed_url = url.to_string();
+    let current_url = parsed
+        .new_feed_url
+        .as_deref()
+        .filter(|candidate| http::check_http_url(candidate).is_ok())
+        .map(str::to_string)
+        .or_else(|| {
+            (response.final_url != feed_url
+                && http::check_http_url(&response.final_url).is_ok())
+            .then(|| response.final_url.clone())
+        });
+    state
+        .store
+        .put_feed_cache(
+            &feed_url,
+            response.etag.as_deref(),
+            response.last_modified.as_deref(),
+            &response.body,
+            now_unix(),
+        )
+        .map_err(storage)?;
+    state
+        .store
+        .save_feed(&feed_url, &parsed, current_url.as_deref())
+        .map_err(storage)?;
+    Ok(summary_from_feed(&feed_url, &parsed))
+}
+
+fn search(state: &State, params: &Value) -> Result<Value, RpcFailure> {
+    let query = params
+        .get("query")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if query.is_empty() {
+        return Ok(wire::page(&state.features, Vec::new(), None, None, &[], None, &[]));
+    }
+
+    if query.starts_with("http://") || query.starts_with("https://") {
+        let show = resolve_url_show(state, query, 0)?;
+        let subscribed = state.store.is_subscribed(&show.feed_url).unwrap_or(false);
+        let node = show_node(state, &show, subscribed);
+        return Ok(wire::page(&state.features, vec![node], None, None, &[], None, &[]));
+    }
+
+    let shows = directory::apple_search(
+        &state.http,
+        &state.directory.itunes,
+        query,
+        None,
+        SEARCH_TIMEOUT,
+    )
+    .map_err(RpcFailure::failure)?;
+    let mut entries = Vec::with_capacity(shows.len());
+    for show in &shows {
+        let _ = cache_directory_show(state, show);
+        let subscribed = state.store.is_subscribed(&show.feed_url).unwrap_or(false);
+        entries.push(directory_show_node(state, show, subscribed));
+    }
+    Ok(wire::page(&state.features, entries, None, None, &[], None, &[]))
+}
+
+// ---------------------------------------------------------------------------
+// Cover and link
+
+fn image_mime(data: &[u8]) -> Option<&'static str> {
+    if data.starts_with(&[0xFF, 0xD8]) {
+        return Some("image/jpeg");
+    }
+    if data.starts_with(&[0x89, b'P', b'N', b'G']) {
+        return Some("image/png");
+    }
+    if data.starts_with(b"GIF") {
+        return Some("image/gif");
+    }
+    if data.len() >= 12 && data.starts_with(b"RIFF") && &data[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    None
+}
+
+fn cover_url(state: &State, key: &str) -> Result<Option<String>, RpcFailure> {
+    if let Some(show_key) = keys::show_key_of_id(key) {
+        let artwork = state
+            .store
+            .show_by_key(show_key)
+            .map_err(storage)?
+            .map(|show| show.artwork)
+            .unwrap_or_default();
+        return Ok((!artwork.is_empty()).then_some(artwork));
+    }
+    if key.starts_with(keys::EPISODE_PREFIX) {
+        if let Some(row) = state.store.episode_by_key(key).map_err(storage)? {
+            if let Some(art) = row.art_url.filter(|url| !url.is_empty()) {
+                return Ok(Some(art));
+            }
+            let artwork = state
+                .store
+                .show_by_key(&row.show_key)
+                .map_err(storage)?
+                .map(|show| show.artwork)
+                .unwrap_or_default();
+            return Ok((!artwork.is_empty()).then_some(artwork));
+        }
+        return Ok(None);
+    }
+    if key.starts_with("http://") || key.starts_with("https://") {
+        return Ok(Some(key.to_string()));
+    }
+    Ok(None)
+}
+
+fn cover(state: &State, params: &Value) -> Result<Value, RpcFailure> {
+    let Some(key) = params.get("key").and_then(Value::as_str) else {
+        return Ok(Value::Null);
+    };
+    let Some(url) = cover_url(state, key)? else {
+        return Ok(Value::Null);
+    };
+    let options = RequestOptions {
+        timeout: COVER_TIMEOUT,
+        max_body: COVER_MAX_BYTES + 1,
+        ..RequestOptions::default()
+    };
+    let Ok(response) = state.http.get(&url, &options) else {
+        return Ok(Value::Null);
+    };
+    if response.status != 200 || response.body.len() > COVER_MAX_BYTES {
+        return Ok(Value::Null);
+    }
+    let Some(mime) = image_mime(&response.body) else {
+        return Ok(Value::Null);
+    };
+    Ok(json!({
+        "mime": mime,
+        "data": wire::base64_encode(&response.body),
+    }))
+}
+
+fn valid_web_link(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    http::check_http_url(trimmed).ok().map(|_| trimmed.to_string())
+}
+
+fn link(state: &State, params: &Value) -> Result<Value, RpcFailure> {
+    let Some(item) = params.get("item").and_then(Value::as_str) else {
+        return Ok(Value::Null);
+    };
+    if item.starts_with(keys::EPISODE_PREFIX) {
+        let Some(row) = state.store.episode_by_key(item).map_err(storage)? else {
+            return Ok(Value::Null);
+        };
+        let page = row.page_url.as_deref().and_then(valid_web_link);
+        let guid = row.guid.as_deref().and_then(valid_web_link);
+        return Ok(page
+            .or(guid)
+            .map(|url| json!({ "url": url }))
+            .unwrap_or(Value::Null));
+    }
+    if let Some(show_key) = keys::show_key_of_id(item) {
+        let found = state
+            .store
+            .show_link(show_key)
+            .map_err(storage)?
+            .and_then(|url| valid_web_link(&url));
+        return Ok(found
+            .map(|url| json!({ "url": url }))
+            .unwrap_or(Value::Null));
+    }
+    Ok(Value::Null)
+}
+
+// ---------------------------------------------------------------------------
+// Actions and flags
+
+fn action_items(params: &Value) -> Vec<String> {
+    params
+        .get("items")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn subscribe_action(state: &State, items: &[String]) -> Result<Value, RpcFailure> {
+    let options = state.config.parse_options();
+    let mut flags = serde_json::Map::new();
+    for item in items {
+        let Some(show_key) = keys::show_key_of_id(item) else {
+            continue;
+        };
+        let Some(feed_url) = state.store.feed_url_for_key(show_key).map_err(storage)? else {
+            continue;
+        };
+        let mut show = state.store.show_by_key(show_key).map_err(storage)?;
+        if show.as_ref().is_none_or(|show| show.title.is_empty()) {
+            // A feed URL with no cached title: fetch it once.
+            let _ = state.refresher.refresh(
+                &state.store,
+                &feed_url,
+                true,
+                SEARCH_TIMEOUT,
+                &options,
+            );
+            show = state.store.show_by_key(show_key).map_err(storage)?;
+        }
+        let show = show.unwrap_or_else(|| ShowSummary {
+            feed_url: feed_url.clone(),
+            title: String::new(),
+            author: String::new(),
+            artwork: String::new(),
+            genre: String::new(),
+        });
+        let link = state.store.show_link(show_key).map_err(storage)?;
+        state
+            .store
+            .add_subscription(
+                &show.feed_url,
+                &show.title,
+                &show.author,
+                &show.artwork,
+                &show.genre,
+                link.as_deref(),
+            )
+            .map_err(storage)?;
+        flags.insert(item.clone(), json!(["subscribed"]));
+    }
+    Ok(json!({ "message": "Subscribed to podcast", "flags": flags }))
+}
+
+fn unsubscribe_action(state: &State, items: &[String]) -> Result<Value, RpcFailure> {
+    let mut flags = serde_json::Map::new();
+    for item in items {
+        let Some(show_key) = keys::show_key_of_id(item) else {
+            continue;
+        };
+        if state
+            .store
+            .remove_subscription_by_key(show_key)
+            .map_err(storage)?
+            .is_some()
+        {
+            flags.insert(item.clone(), json!([]));
+        }
+    }
+    Ok(json!({ "message": "Unsubscribed", "flags": flags }))
+}
+
+fn add_feed_action(state: &State, params: &Value) -> Result<Value, RpcFailure> {
+    let url = params
+        .get("params")
+        .and_then(|value| value.get("url"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .ok_or_else(|| RpcFailure::invalid_params("Feed URL required"))?;
+    let show = resolve_url_show(state, url, 0)?;
+    let link = state
+        .store
+        .show_link(&keys::show_key(&show.feed_url))
+        .map_err(storage)?;
+    state
+        .store
+        .add_subscription(
+            &show.feed_url,
+            &show.title,
+            &show.author,
+            &show.artwork,
+            &show.genre,
+            link.as_deref(),
+        )
+        .map_err(storage)?;
+    Ok(json!({ "message": format!("Added {}", show.title) }))
+}
+
+fn action(state: &State, params: &Value) -> Result<Value, RpcFailure> {
+    let action = params
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcFailure::invalid_params("action needs an action id"))?;
+    let items = action_items(params);
+    match action {
+        "subscribe" => subscribe_action(state, &items),
+        "unsubscribe" => unsubscribe_action(state, &items),
+        "add_feed" => add_feed_action(state, params),
+        other => Err(RpcFailure::invalid_params(format!(
+            "Unknown action {other}"
+        ))),
+    }
+}
+
+fn flags(state: &State, params: &Value) -> Result<Value, RpcFailure> {
+    let mut flags = serde_json::Map::new();
+    for item in action_items(params) {
+        if let Some(show_key) = keys::show_key_of_id(&item) {
+            let subscribed = state
+                .store
+                .is_subscribed_key(show_key)
+                .map_err(storage)?;
+            flags.insert(
+                item,
+                if subscribed {
+                    json!(["subscribed"])
+                } else {
+                    json!([])
+                },
+            );
+        }
+    }
+    Ok(json!({ "flags": flags }))
+}
+
 /// Dispatch one request. `shutdown` is handled by the transport loop.
 pub fn dispatch(runtime: &Mutex<Runtime>, method: &str, params: &Value) -> Result<Value, RpcFailure> {
     match method {
@@ -803,10 +1431,15 @@ pub fn dispatch(runtime: &Mutex<Runtime>, method: &str, params: &Value) -> Resul
             hello(&mut state, params)
         }
         "source.browse" => browse(&snapshot(runtime)?, params),
+        "source.search" => search(&snapshot(runtime)?, params),
         "source.sync" => sync(&snapshot(runtime)?, params),
         "source.open" => open(&snapshot(runtime)?, params),
         "source.read" => read(&snapshot(runtime)?, params),
         "source.close" => close(&snapshot(runtime)?, params),
+        "source.cover" => cover(&snapshot(runtime)?, params),
+        "source.link" => link(&snapshot(runtime)?, params),
+        "source.action" => action(&snapshot(runtime)?, params),
+        "source.flags" => flags(&snapshot(runtime)?, params),
         _ => Err(RpcFailure::method_not_found(method)),
     }
 }
@@ -814,7 +1447,7 @@ pub fn dispatch(runtime: &Mutex<Runtime>, method: &str, params: &Value) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::http::test_server::{TestServer, response};
+    use crate::http::test_server::{TestServer, response, response_bytes};
     use crate::store::{self, now_unix};
     use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -910,6 +1543,22 @@ mod tests {
             }),
         )
         .unwrap();
+        // Keep directory calls inside tests off the public internet.
+        runtime.lock().unwrap().directory = DirectoryEndpoints {
+            itunes: "http://127.0.0.1:9".to_string(),
+            charts: "http://127.0.0.1:9".to_string(),
+        };
+        runtime
+    }
+
+    fn ready_with_directory(
+        dir: &Path,
+        features: Value,
+        config: Value,
+        endpoints: DirectoryEndpoints,
+    ) -> Mutex<Runtime> {
+        let runtime = ready(dir, features, config);
+        runtime.lock().unwrap().directory = endpoints;
         runtime
     }
 
@@ -1046,15 +1695,17 @@ mod tests {
         assert_eq!(page.as_object().unwrap().keys().collect::<Vec<_>>(), vec!["cursor", "entries"]);
         assert_eq!(page["cursor"], Value::Null);
         let entries = page["entries"].as_array().unwrap();
-        assert_eq!(entries.len(), 2);
+        assert_eq!(entries.len(), 4);
         assert_eq!(
             entries[0],
-            json!({"node": {"id": "home", "title": "Home", "subtitle": "Your subscriptions", "collection": false}})
+            json!({"node": {"id": "home", "title": "Home", "subtitle": "Top charts & subscriptions", "collection": false}})
         );
         assert_eq!(
             entries[1],
             json!({"node": {"id": "subs", "title": "Subscriptions", "subtitle": "Your saved shows", "collection": false}})
         );
+        assert_eq!(entries[2]["node"]["id"], "charts");
+        assert_eq!(entries[3]["node"]["id"], "categories");
     }
 
     #[test]
@@ -1836,5 +2487,236 @@ mod tests {
             dispatch(&runtime, "source.close", &json!({})).unwrap(),
             Value::Null
         );
+    }
+
+    // -----------------------------------------------------------------
+    // Search, cover, link, actions, flags
+
+    #[test]
+    fn search_by_feed_url_caches_show_and_episodes() {
+        let dir = TempDir::new();
+        let server = TestServer::start(|_| response("200 OK", &[], FEED_XML));
+        let feed_url = server.url("/feed.xml");
+        let runtime = ready(&dir.0, json!(["flags"]), json!({}));
+
+        let page = dispatch(&runtime, "source.search", &json!({"query": feed_url})).unwrap();
+        let entries = page["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["node"]["id"], keys::show_id(&feed_url));
+        assert_eq!(entries[0]["node"]["title"], "Test Show");
+        assert_eq!(entries[0]["node"]["flags"], json!([]));
+
+        // Empty query returns an empty page without network work.
+        let empty = dispatch(&runtime, "source.search", &json!({"query": "  "})).unwrap();
+        assert_eq!(empty["entries"], json!([]));
+        assert_eq!(empty["cursor"], Value::Null);
+    }
+
+    #[test]
+    fn search_by_html_page_follows_the_alternate_feed() {
+        let dir = TempDir::new();
+        let html = r#"<html><head><link rel="alternate" type="application/rss+xml" href="/feed.xml"></head></html>"#;
+        let server = TestServer::start(move |request| {
+            if request.target.starts_with("/page") {
+                response("200 OK", &[("Content-Type", "text/html")], html)
+            } else {
+                response("200 OK", &[], FEED_XML)
+            }
+        });
+        let runtime = ready(&dir.0, json!([]), json!({}));
+
+        let page = dispatch(
+            &runtime,
+            "source.search",
+            &json!({"query": server.url("/page")}),
+        )
+        .unwrap();
+        let entries = page["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["node"]["id"], keys::show_id(&server.url("/feed.xml")));
+    }
+
+    #[test]
+    fn search_text_uses_the_directory_and_caches_show_metadata() {
+        let dir = TempDir::new();
+        let body = json!({"results": [{
+            "feedUrl": "https://example.com/dir.xml",
+            "collectionName": "Dir Show",
+            "artistName": "Dir Author",
+            "artworkUrl600": "https://example.com/art.jpg",
+            "primaryGenreName": "News",
+            "collectionViewUrl": "https://podcasts.apple.com/us/podcast/id99",
+            "trackCount": 5
+        }]})
+        .to_string();
+        let server = TestServer::start(move |_| response("200 OK", &[], &body));
+        let endpoints = DirectoryEndpoints {
+            itunes: server.url(""),
+            charts: server.url(""),
+        };
+        let runtime = ready_with_directory(&dir.0, json!(["flags"]), json!({}), endpoints);
+
+        let page = dispatch(&runtime, "source.search", &json!({"query": "news"})).unwrap();
+        let entries = page["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["node"]["id"], keys::show_id("https://example.com/dir.xml"));
+        assert_eq!(entries[0]["node"]["title"], "Dir Show");
+
+        let show = snapshot(&runtime)
+            .unwrap()
+            .store
+            .show_by_key(&keys::show_key("https://example.com/dir.xml"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(show.artwork, "https://example.com/art.jpg");
+    }
+
+    #[test]
+    fn charts_and_categories_browse_use_the_directory() {
+        let dir = TempDir::new();
+        let charts = json!({"feed": {"results": [{"id": "7"}]}}).to_string();
+        let lookup = json!({"results": [{
+            "collectionId": 7,
+            "feedUrl": "https://example.com/top.xml",
+            "collectionName": "Top Show",
+            "artistName": "Top Author"
+        }]})
+        .to_string();
+        let server = TestServer::start(move |request| {
+            if request.target.starts_with("/api/v2/") {
+                response("200 OK", &[], &charts)
+            } else {
+                response("200 OK", &[], &lookup)
+            }
+        });
+        let endpoints = DirectoryEndpoints {
+            itunes: server.url(""),
+            charts: server.url(""),
+        };
+        let runtime = ready_with_directory(&dir.0, json!(["flags"]), json!({}), endpoints);
+
+        let page = dispatch(&runtime, "source.browse", &json!({"node": "charts"})).unwrap();
+        let entries = page["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["node"]["id"], keys::show_id("https://example.com/top.xml"));
+        assert_eq!(entries[0]["node"]["title"], "Top Show");
+
+        let cats = dispatch(&runtime, "source.browse", &json!({"node": "categories"})).unwrap();
+        assert_eq!(cats["entries"].as_array().unwrap().len(), 19);
+        assert_eq!(cats["entries"][0]["node"]["id"], "genre:1489:News");
+    }
+
+    #[test]
+    fn cover_returns_image_bytes_and_null_when_missing() {
+        let dir = TempDir::new();
+        let png = b"\x89PNG\r\n\x1a\nrest";
+        let server = TestServer::start(move |_| {
+            response_bytes("200 OK", &[("Content-Type", "image/png")], png)
+        });
+        let runtime = ready(&dir.0, json!([]), json!({}));
+        let state = snapshot(&runtime).unwrap();
+        state
+            .store
+            .cache_show(
+                "https://example.com/a.xml",
+                "Show",
+                "Author",
+                &server.url("/art.png"),
+                "",
+                None,
+                None,
+            )
+            .unwrap();
+
+        let answer = dispatch(
+            &runtime,
+            "source.cover",
+            &json!({"key": keys::show_id("https://example.com/a.xml")}),
+        )
+        .unwrap();
+        assert_eq!(answer["mime"], "image/png");
+        assert_eq!(answer["data"], wire::base64_encode(png));
+
+        let missing = dispatch(
+            &runtime,
+            "source.cover",
+            &json!({"key": keys::show_id("https://example.com/none.xml")}),
+        )
+        .unwrap();
+        assert_eq!(missing, Value::Null);
+    }
+
+    #[test]
+    fn link_prefers_the_page_url_and_never_the_media_url() {
+        let dir = TempDir::new();
+        let xml = FEED_XML.replace(
+            "<title>Ep 2</title><guid>ep-2</guid>",
+            "<title>Ep 2</title><guid>ep-2</guid><link>https://example.com/ep2</link>",
+        );
+        let server = TestServer::start(move |_| response("200 OK", &[], &xml));
+        let feed_url = server.url("/feed.xml");
+        subscribe_raw(&dir.0, &feed_url, "Test Show");
+        let runtime = ready(&dir.0, json!([]), json!({}));
+        dispatch(
+            &runtime,
+            "source.browse",
+            &json!({"node": keys::show_id(&feed_url)}),
+        )
+        .unwrap();
+
+        let ep_key = keys::episode_key(&feed_url, "ep-2");
+        let answer = dispatch(&runtime, "source.link", &json!({"item": ep_key})).unwrap();
+        assert_eq!(answer, json!({"url": "https://example.com/ep2"}));
+
+        // No explicit page link: the guid is used when it is an http(s) URL.
+        let ep1_key = keys::episode_key(&feed_url, "ep-1");
+        assert_eq!(
+            dispatch(&runtime, "source.link", &json!({"item": ep1_key})).unwrap(),
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn add_feed_subscribe_unsubscribe_and_flags_round_trip() {
+        let dir = TempDir::new();
+        let server = TestServer::start(|_| response("200 OK", &[], FEED_XML));
+        let feed_url = server.url("/feed.xml");
+        let show_id = keys::show_id(&feed_url);
+        let runtime = ready(&dir.0, json!(["flags"]), json!({}));
+
+        let added = dispatch(
+            &runtime,
+            "source.action",
+            &json!({"action": "add_feed", "items": [], "params": {"url": feed_url}}),
+        )
+        .unwrap();
+        assert_eq!(added["message"], "Added Test Show");
+
+        let flags = dispatch(
+            &runtime,
+            "source.flags",
+            &json!({"items": [show_id.clone(), "other"]}),
+        )
+        .unwrap();
+        assert_eq!(flags["flags"][&show_id], json!(["subscribed"]));
+        assert!(flags["flags"].get("other").is_none());
+
+        let removed = dispatch(
+            &runtime,
+            "source.action",
+            &json!({"action": "unsubscribe", "items": [show_id.clone()], "params": {}}),
+        )
+        .unwrap();
+        assert_eq!(removed["flags"][&show_id], json!([]));
+        assert!(!snapshot(&runtime).unwrap().store.is_subscribed_key(&keys::show_key(&feed_url)).unwrap());
+
+        let added_again = dispatch(
+            &runtime,
+            "source.action",
+            &json!({"action": "subscribe", "items": [show_id.clone()], "params": {}}),
+        )
+        .unwrap();
+        assert_eq!(added_again["flags"][&show_id], json!(["subscribed"]));
+        assert!(snapshot(&runtime).unwrap().store.is_subscribed(&feed_url).unwrap());
     }
 }
