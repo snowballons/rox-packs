@@ -1,0 +1,485 @@
+//! SQLite persistence under `data_dir`.
+//!
+//! The Python plugin already creates `subscriptions`, `shows` and `feed_cache`.
+//! This module keeps those tables, adds the rewrite's columns and tables, and
+//! runs versioned migrations through `PRAGMA user_version`.
+
+use std::fmt;
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rusqlite::{Connection, OptionalExtension};
+use sha2::{Digest, Sha256};
+
+pub const DB_FILE: &str = "podcasts.db";
+pub const SCHEMA_VERSION: i64 = 1;
+
+/// First 24 hex characters of SHA-256 of the UTF-8 text.
+pub fn short_hash(text: &str) -> String {
+    let digest = Sha256::digest(text.as_bytes());
+    let mut out = String::with_capacity(24);
+    for byte in &digest[..12] {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+/// Show key for a feed URL: trimmed of outer spaces only.
+pub fn show_key(feed_url: &str) -> String {
+    short_hash(feed_url.trim())
+}
+
+pub fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+#[derive(Debug)]
+pub struct StoreError(String);
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self(error.to_string())
+    }
+}
+
+impl From<std::io::Error> for StoreError {
+    fn from(error: std::io::Error) -> Self {
+        Self(error.to_string())
+    }
+}
+
+pub type Result<T> = std::result::Result<T, StoreError>;
+
+/// Old Python `feed_cache.xml_data`: a text column holding raw bytes decoded
+/// as latin-1. Recover the original bytes when every character fits in one
+/// byte; otherwise keep the UTF-8 bytes as they are.
+fn text_to_body(text: &str) -> Vec<u8> {
+    if text.chars().all(|c| (c as u32) <= 0xFF) {
+        text.chars().map(|c| c as u8).collect()
+    } else {
+        text.as_bytes().to_vec()
+    }
+}
+
+/// Raw bytes as the latin-1 text the Python plugin stored.
+#[cfg(test)]
+fn body_to_text(body: &[u8]) -> String {
+    body.iter().map(|&b| b as char).collect()
+}
+
+pub struct Store {
+    conn: Mutex<Connection>,
+}
+
+impl fmt::Debug for Store {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Store")
+    }
+}
+
+impl Store {
+    /// Open `{data_dir}/podcasts.db` and run migrations. No network here.
+    pub fn open(data_dir: &Path) -> Result<Self> {
+        std::fs::create_dir_all(data_dir)?;
+        let path = data_dir.join(DB_FILE);
+        let mut conn = Connection::open(path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        migrate(&mut conn)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    /// Version recorded in `PRAGMA user_version`.
+    pub fn user_version(&self) -> Result<i64> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(conn.query_row("PRAGMA user_version", [], |row| row.get(0))?)
+    }
+
+    /// Feed URLs of all subscriptions, newest subscribed first.
+    pub fn subscription_feed_urls(&self) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT feed_url FROM subscriptions ORDER BY subscribed_at DESC, feed_url ASC",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut urls = Vec::new();
+        for row in rows {
+            urls.push(row?);
+        }
+        Ok(urls)
+    }
+
+    /// Show key of a feed URL in `shows`, `subscriptions`, or by current URL.
+    pub fn feed_url_for_key(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let found: Option<String> = conn
+            .query_row(
+                "SELECT feed_url FROM subscriptions WHERE show_key = ?1 \
+                 UNION SELECT feed_url FROM shows WHERE show_key = ?1 \
+                 LIMIT 1",
+                [key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found)
+    }
+
+    /// Stored feed body bytes and validators, if cached.
+    pub fn feed_cache(&self, feed_url: &str) -> Result<Option<FeedCache>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let row = conn
+            .query_row(
+                "SELECT etag, last_modified, body, fetched_at FROM feed_cache \
+                 WHERE feed_url = ?1",
+                [feed_url],
+                |row| {
+                    Ok(FeedCache {
+                        etag: row.get(0)?,
+                        last_modified: row.get(1)?,
+                        body: row.get(2)?,
+                        fetched_at: row.get(3)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeedCache {
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub body: Option<Vec<u8>>,
+    pub fetched_at: Option<i64>,
+}
+
+fn column_names(conn: &Connection, table: &str) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    let mut names = Vec::new();
+    for row in rows {
+        names.push(row?);
+    }
+    Ok(names)
+}
+
+fn add_column_if_missing(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<()> {
+    let names = column_names(conn, table)?;
+    if !names.iter().any(|name| name == column) {
+        conn.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN {column} {decl}"
+        ))?;
+    }
+    Ok(())
+}
+
+fn migrate(conn: &mut Connection) -> Result<()> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version >= SCHEMA_VERSION {
+        return Ok(());
+    }
+
+    let tx = conn.transaction()?;
+
+    // Tables the Python plugin already creates. Fresh databases get the old
+    // columns first, then the additive steps below, so both paths match.
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS subscriptions (
+            feed_url TEXT PRIMARY KEY,
+            title TEXT,
+            author TEXT,
+            artwork TEXT,
+            genre TEXT,
+            subscribed_at INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS shows (
+            feed_url TEXT PRIMARY KEY,
+            title TEXT,
+            author TEXT,
+            artwork TEXT,
+            genre TEXT,
+            episode_count INTEGER,
+            cached_at INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS feed_cache (
+            feed_url TEXT PRIMARY KEY,
+            etag TEXT,
+            last_modified TEXT,
+            xml_data TEXT,
+            fetched_at INTEGER
+        );",
+    )?;
+
+    for table in ["subscriptions", "shows"] {
+        add_column_if_missing(&tx, table, "show_key", "TEXT")?;
+        add_column_if_missing(&tx, table, "current_url", "TEXT")?;
+        add_column_if_missing(&tx, table, "podcast_guid", "TEXT")?;
+    }
+    add_column_if_missing(&tx, "feed_cache", "body", "BLOB")?;
+
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS episodes (
+            key TEXT PRIMARY KEY,
+            show_key TEXT NOT NULL,
+            guid TEXT,
+            title TEXT,
+            artist TEXT,
+            album TEXT,
+            genre TEXT,
+            published TEXT,
+            published_at INTEGER,
+            year INTEGER,
+            season INTEGER,
+            episode_no INTEGER,
+            duration_ms INTEGER,
+            codec TEXT,
+            bitrate_kbps INTEGER,
+            enclosure_url TEXT,
+            length INTEGER,
+            page_url TEXT,
+            art_url TEXT,
+            chapters TEXT,
+            summary TEXT,
+            downloaded_path TEXT,
+            updated_at INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS charts (
+            country TEXT PRIMARY KEY,
+            fetched_at INTEGER NOT NULL,
+            shows TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_subscriptions_show_key
+            ON subscriptions(show_key);
+        CREATE INDEX IF NOT EXISTS idx_shows_show_key ON shows(show_key);
+        CREATE INDEX IF NOT EXISTS idx_episodes_show_key
+            ON episodes(show_key, published_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_episodes_title ON episodes(title);",
+    )?;
+
+    // Backfill show keys from the original feed URL.
+    for table in ["subscriptions", "shows"] {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT feed_url FROM {table} WHERE show_key IS NULL"
+        ))?;
+        let pending: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        drop(stmt);
+        for feed_url in pending {
+            tx.execute(
+                &format!("UPDATE {table} SET show_key = ?1 WHERE feed_url = ?2"),
+                rusqlite::params![show_key(&feed_url), feed_url],
+            )?;
+        }
+    }
+
+    // Convert the Python latin-1 text cache to a blob once.
+    let pending: Vec<(String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT feed_url, xml_data FROM feed_cache
+             WHERE xml_data IS NOT NULL AND body IS NULL",
+        )?;
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<std::result::Result<_, _>>()?
+    };
+    for (feed_url, text) in pending {
+        let body = text_to_body(&text);
+        tx.execute(
+            "UPDATE feed_cache SET body = ?1, xml_data = NULL WHERE feed_url = ?2",
+            rusqlite::params![body, feed_url],
+        )?;
+    }
+
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    tx.commit()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "rox-podcast-store-test-{}-{}",
+                std::process::id(),
+                id
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn short_hash_is_24_hex_chars() {
+        let key = show_key("  https://example.com/feed.xml  ");
+        assert_eq!(key.len(), 24);
+        assert_eq!(key, show_key("https://example.com/feed.xml"));
+        assert!(key.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(key, show_key("https://example.com/Feed.xml"));
+    }
+
+    #[test]
+    fn fresh_db_has_schema_and_version() {
+        let dir = TempDir::new();
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(store.user_version().unwrap(), SCHEMA_VERSION);
+        assert!(store.subscription_feed_urls().unwrap().is_empty());
+        assert!(store.feed_cache("https://example.com/f.xml").unwrap().is_none());
+
+        // Reopen is a no-op migration.
+        drop(store);
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(store.user_version().unwrap(), SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn migrates_python_database_and_keeps_rows() {
+        let dir = TempDir::new();
+        let db_path = dir.path().join(DB_FILE);
+        let raw_feed = b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>\
+<rss><channel><title>Caf\xe9</title></channel></rss>";
+        let feed_url = "https://example.com/feed.xml";
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE subscriptions (
+                    feed_url TEXT PRIMARY KEY, title TEXT, author TEXT,
+                    artwork TEXT, genre TEXT, subscribed_at INTEGER
+                );
+                CREATE TABLE shows (
+                    feed_url TEXT PRIMARY KEY, title TEXT, author TEXT,
+                    artwork TEXT, genre TEXT, episode_count INTEGER,
+                    cached_at INTEGER
+                );
+                CREATE TABLE feed_cache (
+                    feed_url TEXT PRIMARY KEY, etag TEXT, last_modified TEXT,
+                    xml_data TEXT, fetched_at INTEGER
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO subscriptions VALUES (?1, 'Café Show', 'Ann', 'art', 'News', 10)",
+                [feed_url],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO shows VALUES (?1, 'Café Show', 'Ann', 'art', 'News', 2, 20)",
+                [feed_url],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO feed_cache VALUES (?1, '\"etag1\"', 'Mon', ?2, 30)",
+                rusqlite::params![feed_url, body_to_text(raw_feed)],
+            )
+            .unwrap();
+            // A second row with a non-latin-1 character must stay UTF-8 bytes.
+            conn.execute(
+                "INSERT INTO feed_cache VALUES ('https://example.com/utf.xml', NULL, NULL, '漢', 31)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(store.user_version().unwrap(), SCHEMA_VERSION);
+
+        let key = show_key(feed_url);
+        assert_eq!(
+            store.feed_url_for_key(&key).unwrap().as_deref(),
+            Some(feed_url)
+        );
+        assert_eq!(store.subscription_feed_urls().unwrap(), vec![feed_url]);
+
+        let cache = store.feed_cache(feed_url).unwrap().unwrap();
+        assert_eq!(cache.body.as_deref(), Some(raw_feed.as_slice()));
+        assert_eq!(cache.etag.as_deref(), Some("\"etag1\""));
+        assert_eq!(cache.last_modified.as_deref(), Some("Mon"));
+        assert_eq!(cache.fetched_at, Some(30));
+
+        let utf = store
+            .feed_cache("https://example.com/utf.xml")
+            .unwrap()
+            .unwrap();
+        assert_eq!(utf.body.as_deref(), Some("漢".as_bytes()));
+
+        // The legacy text column is cleared after conversion.
+        let conn = Connection::open(&db_path).unwrap();
+        let remaining: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM feed_cache WHERE xml_data IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 0);
+
+        // Old metadata rows are kept as they were.
+        let title: String = conn
+            .query_row(
+                "SELECT title FROM subscriptions WHERE feed_url = ?1",
+                [feed_url],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(title, "Café Show");
+        let key_col: String = conn
+            .query_row(
+                "SELECT show_key FROM shows WHERE feed_url = ?1",
+                [feed_url],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(key_col, key);
+        drop(conn);
+
+        // Second open must not change anything.
+        drop(store);
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(
+            store.feed_cache(feed_url).unwrap().unwrap().body.as_deref(),
+            Some(raw_feed.as_slice())
+        );
+    }
+
+    #[test]
+    fn text_to_body_falls_back_to_utf8() {
+        assert_eq!(text_to_body("Café"), "Café".chars().map(|c| c as u8).collect::<Vec<_>>());
+        assert_eq!(text_to_body("漢"), "漢".as_bytes());
+    }
+}

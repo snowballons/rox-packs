@@ -5,6 +5,7 @@ use std::sync::Mutex;
 
 use serde_json::{Value, json};
 
+use crate::store::Store;
 use crate::wire::{self, Features, RpcFailure};
 
 pub const DEFAULT_COUNTRY: &str = "us";
@@ -28,14 +29,28 @@ impl Default for Config {
 }
 
 /// Process state set up by `hello`.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Runtime {
     pub features: Features,
     pub config: Config,
     pub locale: String,
     pub platform: String,
     pub data_dir: Option<PathBuf>,
+    pub store: Option<Store>,
     pub ready: bool,
+}
+
+impl std::fmt::Debug for Runtime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Runtime")
+            .field("features", &self.features)
+            .field("config", &self.config)
+            .field("locale", &self.locale)
+            .field("platform", &self.platform)
+            .field("data_dir", &self.data_dir)
+            .field("ready", &self.ready)
+            .finish()
+    }
 }
 
 /// A two-letter region from a BCP 47 tag, lowercased.
@@ -104,11 +119,16 @@ fn hello(runtime: &mut Runtime, params: &Value) -> Result<Value, RpcFailure> {
         .unwrap_or("")
         .to_string();
 
+    let data_dir = PathBuf::from(data_dir);
+    let store = Store::open(&data_dir)
+        .map_err(|e| RpcFailure::failure(format!("Cannot open database: {e}")))?;
+
     runtime.features = Features::from_value(object.get("features"));
     runtime.config = parse_config(&config, &locale);
     runtime.locale = locale;
     runtime.platform = platform;
-    runtime.data_dir = Some(PathBuf::from(data_dir));
+    runtime.data_dir = Some(data_dir);
+    runtime.store = Some(store);
     runtime.ready = true;
 
     Ok(json!({
