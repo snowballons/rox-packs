@@ -207,11 +207,24 @@ impl Store {
         )?;
         tx.execute(
             "UPDATE subscriptions SET
-                 current_url = COALESCE(?1, current_url),
-                 podcast_guid = COALESCE(?2, podcast_guid),
-                 show_key = ?3
-             WHERE feed_url = ?4",
-            rusqlite::params![current_url, feed.podcast_guid, key, feed_url],
+                 title = ?1,
+                 author = ?2,
+                 artwork = ?3,
+                 genre = ?4,
+                 current_url = COALESCE(?5, current_url),
+                 podcast_guid = COALESCE(?6, podcast_guid),
+                 show_key = ?7
+             WHERE feed_url = ?8",
+            rusqlite::params![
+                feed.title,
+                feed.author,
+                feed.artwork,
+                feed.genre,
+                current_url,
+                feed.podcast_guid,
+                key,
+                feed_url
+            ],
         )?;
 
         let artist = if feed.author.is_empty() {
@@ -225,9 +238,9 @@ impl Store {
                      key, show_key, guid, title, artist, album, genre, published,
                      published_at, year, season, episode_no, duration_ms, codec,
                      bitrate_kbps, enclosure_url, length, page_url, art_url, chapters,
-                     summary, updated_at)
+                     summary, sort_order, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                         ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
+                         ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
                  ON CONFLICT(key) DO UPDATE SET
                      show_key = excluded.show_key,
                      guid = excluded.guid,
@@ -249,9 +262,10 @@ impl Store {
                      art_url = excluded.art_url,
                      chapters = excluded.chapters,
                      summary = excluded.summary,
+                     sort_order = excluded.sort_order,
                      updated_at = excluded.updated_at",
             )?;
-            for ep in &feed.episodes {
+            for (order, ep) in feed.episodes.iter().enumerate() {
                 let chapters: Vec<serde_json::Value> = ep
                     .chapters
                     .iter()
@@ -282,6 +296,7 @@ impl Store {
                     ep.art_url,
                     chapters_json,
                     ep.summary,
+                    order as i64,
                     now
                 ])?;
             }
@@ -313,7 +328,7 @@ impl Store {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare(
             "SELECT key FROM episodes WHERE show_key = ?1
-             ORDER BY COALESCE(published_at, 0) DESC, key ASC",
+             ORDER BY COALESCE(sort_order, 0) ASC, key ASC",
         )?;
         let rows = stmt.query_map([show_key], |row| row.get::<_, String>(0))?;
         let mut keys = Vec::new();
@@ -321,6 +336,111 @@ impl Store {
             keys.push(row?);
         }
         Ok(keys)
+    }
+
+    /// All subscriptions, newest subscribed first.
+    pub fn subscriptions(&self) -> Result<Vec<ShowSummary>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT feed_url, COALESCE(title, ''), COALESCE(author, ''),
+                    COALESCE(artwork, ''), COALESCE(genre, '')
+             FROM subscriptions ORDER BY subscribed_at DESC, feed_url ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(ShowSummary {
+                feed_url: row.get(0)?,
+                title: row.get(1)?,
+                author: row.get(2)?,
+                artwork: row.get(3)?,
+                genre: row.get(4)?,
+            })
+        })?;
+        let mut shows = Vec::new();
+        for row in rows {
+            shows.push(row?);
+        }
+        Ok(shows)
+    }
+
+    /// Show metadata by show key, from `shows` or `subscriptions`.
+    pub fn show_by_key(&self, show_key: &str) -> Result<Option<ShowSummary>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let found = conn
+            .query_row(
+                "SELECT feed_url, COALESCE(title, ''), COALESCE(author, ''),
+                        COALESCE(artwork, ''), COALESCE(genre, '')
+                 FROM shows WHERE show_key = ?1
+                 UNION ALL
+                 SELECT feed_url, COALESCE(title, ''), COALESCE(author, ''),
+                        COALESCE(artwork, ''), COALESCE(genre, '')
+                 FROM subscriptions WHERE show_key = ?1
+                 LIMIT 1",
+                [show_key],
+                |row| {
+                    Ok(ShowSummary {
+                        feed_url: row.get(0)?,
+                        title: row.get(1)?,
+                        author: row.get(2)?,
+                        artwork: row.get(3)?,
+                        genre: row.get(4)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(found)
+    }
+
+    /// Whether the feed URL is subscribed.
+    pub fn is_subscribed(&self, feed_url: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM subscriptions WHERE feed_url = ?1 LIMIT 1",
+                [feed_url],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// Episode rows for a show in feed order: newest first.
+    pub fn episode_rows(&self, show_key: &str) -> Result<Vec<EpisodeRow>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT key, title, artist, album, genre, published, year, season,
+                    episode_no, duration_ms, codec, bitrate_kbps, enclosure_url,
+                    length, page_url, art_url, chapters, summary, downloaded_path
+             FROM episodes WHERE show_key = ?1
+             ORDER BY COALESCE(sort_order, 0) ASC, key ASC",
+        )?;
+        let rows = stmt.query_map([show_key], |row| {
+            Ok(EpisodeRow {
+                key: row.get(0)?,
+                title: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                artist: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                album: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                genre: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                published: row.get(5)?,
+                year: row.get::<_, Option<i64>>(6)?.unwrap_or(0),
+                season: row.get::<_, Option<i64>>(7)?.unwrap_or(0),
+                episode_no: row.get::<_, Option<i64>>(8)?.unwrap_or(0),
+                duration_ms: row.get::<_, Option<i64>>(9)?.unwrap_or(0),
+                codec: row.get::<_, Option<String>>(10)?.unwrap_or_default(),
+                bitrate_kbps: row.get::<_, Option<i64>>(11)?.unwrap_or(0),
+                enclosure_url: row.get(12)?,
+                length: row.get(13)?,
+                page_url: row.get(14)?,
+                art_url: row.get(15)?,
+                chapters: row.get(16)?,
+                summary: row.get(17)?,
+                downloaded_path: row.get(18)?,
+            })
+        })?;
+        let mut episodes = Vec::new();
+        for row in rows {
+            episodes.push(row?);
+        }
+        Ok(episodes)
     }
 
     /// Stored feed body bytes and validators, if cached.
@@ -351,6 +471,38 @@ pub struct FeedCache {
     pub last_modified: Option<String>,
     pub body: Option<Vec<u8>>,
     pub fetched_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShowSummary {
+    pub feed_url: String,
+    pub title: String,
+    pub author: String,
+    pub artwork: String,
+    pub genre: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpisodeRow {
+    pub key: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub genre: String,
+    pub published: Option<String>,
+    pub year: i64,
+    pub season: i64,
+    pub episode_no: i64,
+    pub duration_ms: i64,
+    pub codec: String,
+    pub bitrate_kbps: i64,
+    pub enclosure_url: Option<String>,
+    pub length: Option<i64>,
+    pub page_url: Option<String>,
+    pub art_url: Option<String>,
+    pub chapters: Option<String>,
+    pub summary: Option<String>,
+    pub downloaded_path: Option<String>,
 }
 
 fn column_names(conn: &Connection, table: &str) -> Result<Vec<String>> {
@@ -441,6 +593,7 @@ fn migrate(conn: &mut Connection) -> Result<()> {
             chapters TEXT,
             summary TEXT,
             downloaded_path TEXT,
+            sort_order INTEGER,
             updated_at INTEGER
         );
         CREATE TABLE IF NOT EXISTS charts (

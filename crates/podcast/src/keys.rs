@@ -4,10 +4,33 @@
 //! (trimmed of outer spaces only). Episode key: `ep:<show hash>:<guid hash>`,
 //! where the guid falls back to the enclosure URL when the item has none.
 
+use sha2::{Digest, Sha256};
+
 use crate::store::short_hash;
 
 pub const SHOW_PREFIX: &str = "show:";
 pub const EPISODE_PREFIX: &str = "ep:";
+
+/// First 16 hex chars of SHA-256 over `b"v2\n"` then the episode keys in
+/// order, joined by `\n`, with no trailing newline.
+pub fn sync_token<'a>(keys: impl IntoIterator<Item = &'a str>) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"v2\n");
+    let mut first = true;
+    for key in keys {
+        if !first {
+            hasher.update(b"\n");
+        }
+        hasher.update(key.as_bytes());
+        first = false;
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(16);
+    for byte in &digest[..8] {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
 
 /// Hash of a feed URL, trimmed of leading and trailing spaces.
 pub fn clean_key(raw: &str) -> String {
@@ -79,6 +102,17 @@ mod tests {
             clean_key("https://example.com/a?x=1&y=2"),
             clean_key("https://example.com/a?y=2&x=1")
         );
+    }
+
+    #[test]
+    fn golden_sync_token() {
+        // sha256(b"v2\n" + "ep:a:1\nep:a:2")[:16]
+        assert_eq!(sync_token(["ep:a:1", "ep:a:2"]), "7649c249300a2fc3");
+        // sha256(b"v2\n")[:16]
+        assert_eq!(sync_token([]), "81db67b6a5702b9b");
+        assert_eq!(sync_token(["ek1"]), "202370adf31210ed");
+        // The old Python token shape (no version prefix) must not match.
+        assert_ne!(sync_token(["ep:a:1", "ep:a:2"]), "6978352e6289ba09");
     }
 
     #[test]
