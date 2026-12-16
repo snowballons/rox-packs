@@ -409,38 +409,44 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT key, title, artist, album, genre, published, year, season,
                     episode_no, duration_ms, codec, bitrate_kbps, enclosure_url,
-                    length, page_url, art_url, chapters, summary, downloaded_path
+                    length, page_url, art_url, chapters, summary, downloaded_path,
+                    show_key, guid
              FROM episodes WHERE show_key = ?1
              ORDER BY COALESCE(sort_order, 0) ASC, key ASC",
         )?;
-        let rows = stmt.query_map([show_key], |row| {
-            Ok(EpisodeRow {
-                key: row.get(0)?,
-                title: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                artist: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                album: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                genre: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
-                published: row.get(5)?,
-                year: row.get::<_, Option<i64>>(6)?.unwrap_or(0),
-                season: row.get::<_, Option<i64>>(7)?.unwrap_or(0),
-                episode_no: row.get::<_, Option<i64>>(8)?.unwrap_or(0),
-                duration_ms: row.get::<_, Option<i64>>(9)?.unwrap_or(0),
-                codec: row.get::<_, Option<String>>(10)?.unwrap_or_default(),
-                bitrate_kbps: row.get::<_, Option<i64>>(11)?.unwrap_or(0),
-                enclosure_url: row.get(12)?,
-                length: row.get(13)?,
-                page_url: row.get(14)?,
-                art_url: row.get(15)?,
-                chapters: row.get(16)?,
-                summary: row.get(17)?,
-                downloaded_path: row.get(18)?,
-            })
-        })?;
+        let rows = stmt.query_map([show_key], map_episode_row)?;
         let mut episodes = Vec::new();
         for row in rows {
             episodes.push(row?);
         }
         Ok(episodes)
+    }
+
+    /// One episode row by its key.
+    pub fn episode_by_key(&self, key: &str) -> Result<Option<EpisodeRow>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let row = conn
+            .query_row(
+                "SELECT key, title, artist, album, genre, published, year, season,
+                        episode_no, duration_ms, codec, bitrate_kbps, enclosure_url,
+                        length, page_url, art_url, chapters, summary, downloaded_path,
+                        show_key, guid
+                 FROM episodes WHERE key = ?1",
+                [key],
+                map_episode_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Change the stored byte length of an episode after a probe.
+    pub fn set_episode_length(&self, key: &str, length: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "UPDATE episodes SET length = ?1 WHERE key = ?2",
+            rusqlite::params![length, key],
+        )?;
+        Ok(())
     }
 
     /// Stored feed body bytes and validators, if cached.
@@ -473,6 +479,32 @@ pub struct FeedCache {
     pub fetched_at: Option<i64>,
 }
 
+fn map_episode_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EpisodeRow> {
+    Ok(EpisodeRow {
+        key: row.get(0)?,
+        title: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+        artist: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+        album: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+        genre: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+        published: row.get(5)?,
+        year: row.get::<_, Option<i64>>(6)?.unwrap_or(0),
+        season: row.get::<_, Option<i64>>(7)?.unwrap_or(0),
+        episode_no: row.get::<_, Option<i64>>(8)?.unwrap_or(0),
+        duration_ms: row.get::<_, Option<i64>>(9)?.unwrap_or(0),
+        codec: row.get::<_, Option<String>>(10)?.unwrap_or_default(),
+        bitrate_kbps: row.get::<_, Option<i64>>(11)?.unwrap_or(0),
+        enclosure_url: row.get(12)?,
+        length: row.get(13)?,
+        page_url: row.get(14)?,
+        art_url: row.get(15)?,
+        chapters: row.get(16)?,
+        summary: row.get(17)?,
+        downloaded_path: row.get(18)?,
+        show_key: row.get(19)?,
+        guid: row.get(20)?,
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShowSummary {
     pub feed_url: String,
@@ -503,6 +535,8 @@ pub struct EpisodeRow {
     pub chapters: Option<String>,
     pub summary: Option<String>,
     pub downloaded_path: Option<String>,
+    pub show_key: String,
+    pub guid: Option<String>,
 }
 
 fn column_names(conn: &Connection, table: &str) -> Result<Vec<String>> {

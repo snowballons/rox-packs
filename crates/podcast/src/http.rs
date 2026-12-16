@@ -117,6 +117,15 @@ impl Default for RequestOptions {
     }
 }
 
+/// A bounded range read for audio streams: at most `want` bytes.
+#[derive(Debug, Clone)]
+pub struct RangeResponse {
+    pub status: u16,
+    pub content_range: Option<String>,
+    pub content_length: Option<u64>,
+    pub body: Vec<u8>,
+}
+
 #[derive(Debug, Clone)]
 pub struct HttpResponse {
     pub status: u16,
@@ -199,6 +208,56 @@ impl HttpClient {
         }
         let response = request.call().map_err(describe_error)?;
         read_response(response, options.max_body)
+    }
+
+    /// GET with `Range: bytes=start-end`, reading at most `want` bytes.
+    /// A 200 at `start > 0` answers with an empty body so the caller can
+    /// error without downloading the rest of the file.
+    pub fn get_range(
+        &self,
+        url: &str,
+        start: u64,
+        end: u64,
+        want: usize,
+        timeout: Duration,
+    ) -> Result<RangeResponse> {
+        use std::io::Read as _;
+
+        check_http_url(url)?;
+        let mut request = self
+            .agent
+            .get(url.trim())
+            .config()
+            .timeout_global(Some(timeout))
+            .build();
+        let range = format!("bytes={start}-{end}");
+        request = request.header("Range", range.as_str());
+        let response = request.call().map_err(describe_error)?;
+        let status = response.status().as_u16();
+        let content_range = header_text(&response, "content-range");
+        let content_length = header_text(&response, "content-length").and_then(|v| v.parse().ok());
+
+        let skip_body = want == 0
+            || !(status == 200 || status == 206)
+            || (status == 200 && start > 0);
+        let body = if skip_body {
+            Vec::new()
+        } else {
+            let reader = response.into_body().into_reader();
+            let mut body = Vec::new();
+            reader
+                .take(want as u64)
+                .read_to_end(&mut body)
+                .map_err(|_| HttpError::new("network error"))?;
+            body
+        };
+
+        Ok(RangeResponse {
+            status,
+            content_range,
+            content_length,
+            body,
+        })
     }
 
     pub fn head(&self, url: &str, timeout: Duration) -> Result<HttpResponse> {
@@ -590,6 +649,90 @@ mod tests {
             .unwrap();
         assert_eq!(answer.status, 200);
         assert_eq!(answer.content_length, Some(12345));
+        assert!(answer.body.is_empty());
+    }
+
+    fn raw_response(status: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
+        let mut out = format!("HTTP/1.1 {status}\r\n").into_bytes();
+        for (name, value) in headers {
+            out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+        }
+        out.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
+        out.extend_from_slice(b"Connection: close\r\n\r\n");
+        out.extend_from_slice(body);
+        out
+    }
+
+    #[test]
+    fn range_read_returns_only_asked_bytes() {
+        let data: Vec<u8> = (0..64).collect();
+        let server = TestServer::start(move |req| {
+            let range = req.headers.get("range").cloned().unwrap_or_default();
+            let (start, end) = range
+                .strip_prefix("bytes=")
+                .and_then(|r| r.split_once('-'))
+                .map(|(a, b)| (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap()))
+                .unwrap();
+            let body = &data[start..=end.min(data.len() - 1)];
+            let content_range = format!("bytes {start}-{end}/{}", data.len());
+            raw_response(
+                "206 Partial Content",
+                &[("Content-Range", content_range.as_str())],
+                body,
+            )
+        });
+        let client = HttpClient::new();
+        let answer = client
+            .get_range(&server.url("/ep.mp3"), 10, 13, 4, Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(answer.status, 206);
+        assert_eq!(answer.body, vec![10, 11, 12, 13]);
+        assert!(answer.content_range.as_deref().unwrap().ends_with("/64"));
+    }
+
+    #[test]
+    fn range_probe_reads_no_body() {
+        let server = TestServer::start(|_| {
+            raw_response(
+                "206 Partial Content",
+                &[("Content-Range", "bytes 0-0/12345")],
+                &[0u8],
+            )
+        });
+        let client = HttpClient::new();
+        let answer = client
+            .get_range(&server.url("/ep.mp3"), 0, 0, 0, Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(answer.status, 206);
+        assert!(answer.body.is_empty());
+        assert_eq!(answer.content_range.as_deref(), Some("bytes 0-0/12345"));
+    }
+
+    #[test]
+    fn range_200_at_zero_is_bounded_and_at_later_offset_is_empty() {
+        let server = TestServer::start(|_| raw_response("200 OK", &[], &[1u8, 2, 3, 4, 5, 6, 7, 8]));
+        let client = HttpClient::new();
+        let answer = client
+            .get_range(&server.url("/ep.mp3"), 0, 7, 4, Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(answer.status, 200);
+        assert_eq!(answer.body, vec![1, 2, 3, 4]);
+
+        let later = client
+            .get_range(&server.url("/ep.mp3"), 4, 7, 4, Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(later.status, 200);
+        assert!(later.body.is_empty());
+    }
+
+    #[test]
+    fn range_416_answers_empty() {
+        let server = TestServer::start(|_| raw_response("416 Range Not Satisfiable", &[], &[]));
+        let client = HttpClient::new();
+        let answer = client
+            .get_range(&server.url("/ep.mp3"), 100, 103, 4, Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(answer.status, 416);
         assert!(answer.body.is_empty());
     }
 

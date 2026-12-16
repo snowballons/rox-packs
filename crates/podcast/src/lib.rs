@@ -6,4 +6,5 @@ pub mod http;
 pub mod keys;
 pub mod refresh;
 pub mod store;
+pub mod stream;
 pub mod wire;

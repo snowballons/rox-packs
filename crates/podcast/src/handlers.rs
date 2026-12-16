@@ -7,9 +7,11 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::feed::ParseOptions;
+use crate::http::HttpClient;
 use crate::keys;
 use crate::refresh::{FeedRefresher, RefreshSource};
 use crate::store::{EpisodeRow, ShowSummary, Store, StoreError};
+use crate::stream::{self, StreamRegistry};
 use crate::wire::{self, Features, RpcFailure, TrackInput};
 
 pub const DEFAULT_COUNTRY: &str = "us";
@@ -21,6 +23,9 @@ pub const MAX_MAX_EPISODES: u32 = 500;
 pub const BROWSE_FEED_TIMEOUT: Duration = Duration::from_secs(10);
 /// The first sync page has 60 s; the feed fetch keeps its own bound.
 pub const SYNC_FEED_TIMEOUT: Duration = Duration::from_secs(15);
+/// A dead enclosure URL may refresh its feed inside open; probe + refresh
+/// stays under the host's 20 s open timeout.
+pub const OPEN_REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
 
 const SHOW_PAGE_SIZE: usize = wire::PAGE_SIZE;
 const HOME_SHELF: usize = 12;
@@ -63,6 +68,8 @@ pub struct Runtime {
     pub data_dir: Option<PathBuf>,
     pub store: Option<Arc<Store>>,
     pub refresher: Arc<FeedRefresher>,
+    pub http: HttpClient,
+    pub streams: Arc<Mutex<StreamRegistry>>,
     pub ready: bool,
 }
 
@@ -76,6 +83,8 @@ impl Default for Runtime {
             data_dir: None,
             store: None,
             refresher: Arc::new(FeedRefresher::new()),
+            http: HttpClient::new(),
+            streams: Arc::new(Mutex::new(StreamRegistry::default())),
             ready: false,
         }
     }
@@ -102,6 +111,8 @@ struct State {
     config: Config,
     store: Arc<Store>,
     refresher: Arc<FeedRefresher>,
+    http: HttpClient,
+    streams: Arc<Mutex<StreamRegistry>>,
 }
 
 fn snapshot(runtime: &Mutex<Runtime>) -> Result<State, RpcFailure> {
@@ -118,6 +129,8 @@ fn snapshot(runtime: &Mutex<Runtime>) -> Result<State, RpcFailure> {
         config: guard.config.clone(),
         store,
         refresher: Arc::clone(&guard.refresher),
+        http: guard.http.clone(),
+        streams: Arc::clone(&guard.streams),
     })
 }
 
@@ -210,6 +223,8 @@ fn hello(runtime: &mut Runtime, params: &Value) -> Result<Value, RpcFailure> {
     runtime.data_dir = Some(data_dir);
     runtime.store = Some(Arc::new(store));
     runtime.refresher = Arc::new(FeedRefresher::new());
+    runtime.http = HttpClient::new();
+    runtime.streams = Arc::new(Mutex::new(StreamRegistry::default()));
     runtime.ready = true;
 
     Ok(json!({
@@ -593,6 +608,193 @@ fn sync(state: &State, params: &Value) -> Result<Value, RpcFailure> {
     Ok(wire::sync_page(false, tracks, cursor, token))
 }
 
+// ---------------------------------------------------------------------------
+// Open, read, close
+
+fn invalid_track_key(key: &str) -> RpcFailure {
+    RpcFailure::invalid_params(format!("Invalid track key: {key}"))
+}
+
+fn open(state: &State, params: &Value) -> Result<Value, RpcFailure> {
+    let key = params
+        .get("key")
+        .and_then(Value::as_str)
+        .filter(|key| !key.is_empty())
+        .ok_or_else(|| RpcFailure::invalid_params("open needs a key"))?;
+    if !key.starts_with(keys::EPISODE_PREFIX) {
+        return Err(invalid_track_key(key));
+    }
+
+    let mut row = state
+        .store
+        .episode_by_key(key)
+        .map_err(storage)?
+        .ok_or_else(|| RpcFailure::failure(format!("Unknown track key: {key}")))?;
+    let mut url = match row.enclosure_url.as_deref().map(str::trim) {
+        Some(url) if !url.is_empty() => url.to_string(),
+        _ => {
+            return Err(RpcFailure::failure(format!(
+                "Episode has no audio URL: {key}"
+            )));
+        }
+    };
+
+    // Probe the enclosure. A dead URL or 401/403/404 refreshes the feed once,
+    // then the probe runs again on the stored URL.
+    let probe = match stream::probe(&state.http, &url) {
+        stream::ProbeOutcome::Ready(probe) => probe,
+        stream::ProbeOutcome::Fatal(message) => return Err(RpcFailure::failure(message)),
+        stream::ProbeOutcome::Retry(first_error) => {
+            let feed_url = state
+                .store
+                .feed_url_for_key(&row.show_key)
+                .map_err(storage)?
+                .ok_or_else(|| {
+                    RpcFailure::failure(format!(
+                        "Feed URL for show:{} is not stored; the plugin database may have been reset",
+                        row.show_key
+                    ))
+                })?;
+            let options = state.config.parse_options();
+            state
+                .refresher
+                .refresh(
+                    &state.store,
+                    &feed_url,
+                    true,
+                    OPEN_REFRESH_TIMEOUT,
+                    &options,
+                )
+                .map_err(|error| {
+                    RpcFailure::failure(format!(
+                        "{first_error}; feed refresh failed: {}",
+                        error.0
+                    ))
+                })?;
+            row = state
+                .store
+                .episode_by_key(key)
+                .map_err(storage)?
+                .ok_or_else(|| {
+                    RpcFailure::failure(format!("Episode {key} is no longer in the feed"))
+                })?;
+            url = match row.enclosure_url.as_deref().map(str::trim) {
+                Some(url) if !url.is_empty() => url.to_string(),
+                _ => {
+                    return Err(RpcFailure::failure(format!(
+                        "Episode has no audio URL: {key}"
+                    )));
+                }
+            };
+            match stream::probe(&state.http, &url) {
+                stream::ProbeOutcome::Ready(probe) => probe,
+                stream::ProbeOutcome::Retry(message) | stream::ProbeOutcome::Fatal(message) => {
+                    return Err(RpcFailure::failure(format!(
+                        "Audio URL failed after feed refresh: {message}"
+                    )));
+                }
+            }
+        }
+    };
+
+    let stored_length = row.length.filter(|len| *len > 0).map(|len| len as u64);
+    let length = stored_length.or(probe.length);
+    if stored_length.is_none()
+        && let Some(probe_length) = probe.length
+        && probe_length > 0
+    {
+        // Keep the learned size for the next open.
+        let _ = state.store.set_episode_length(key, probe_length as i64);
+    }
+    let chapters = stream::chapters_from_json(row.chapters.as_deref());
+    let instance = stream::StreamInstance::new(
+        url.clone(),
+        length,
+        probe.seekable,
+        chapters.clone(),
+    );
+    let stream_id = state
+        .streams
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(instance);
+
+    let mut result = json!({
+        "stream": stream_id,
+        "hint": stream::hint_for_url(&url),
+        "length": length,
+        "seekable": probe.seekable,
+        "live": false,
+        "buffer": "ahead",
+    });
+    if state.features.has("open-duration") {
+        result["duration_ms"] = json!(row.duration_ms.max(0) as u64);
+    }
+    if state.features.has("chapters") && !chapters.is_empty() {
+        let list: Vec<Value> = chapters
+            .iter()
+            .map(|chapter| {
+                json!({
+                    "start_ms": chapter.start_ms.max(0) as u64,
+                    "title": wire::clip(&chapter.title),
+                })
+            })
+            .collect();
+        result["chapters"] = Value::Array(list);
+    }
+    Ok(result)
+}
+
+fn read(state: &State, params: &Value) -> Result<Value, RpcFailure> {
+    let stream_id = params
+        .get("stream")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| RpcFailure::invalid_params("read needs a stream id"))?;
+    let instance = state
+        .streams
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(stream_id)
+        .ok_or_else(|| RpcFailure::failure(format!("Stream {stream_id} not open")))?;
+
+    let offset = match params.get("offset") {
+        None | Some(Value::Null) => 0u64,
+        Some(value) => value
+            .as_u64()
+            .ok_or_else(|| RpcFailure::invalid_params("offset must be a non-negative integer"))?,
+    };
+    let len = match params.get("len") {
+        None | Some(Value::Null) => 0usize,
+        Some(value) => value
+            .as_u64()
+            .ok_or_else(|| RpcFailure::invalid_params("len must be a non-negative integer"))?
+            .min(usize::MAX as u64) as usize,
+    };
+    let want = len.min(stream::CHUNK_CAP);
+    if want == 0 {
+        return Ok(json!({ "data": "" }));
+    }
+
+    let bytes = instance
+        .read(&state.http, offset, want)
+        .map_err(|error| RpcFailure::failure(error.0))?;
+    Ok(json!({ "data": wire::base64_encode(&bytes) }))
+}
+
+fn close(state: &State, params: &Value) -> Result<Value, RpcFailure> {
+    let stream_id = params.get("stream").and_then(Value::as_str).unwrap_or("");
+    if !stream_id.is_empty() {
+        let removed = state
+            .streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(stream_id);
+        drop(removed);
+    }
+    Ok(Value::Null)
+}
+
 /// Dispatch one request. `shutdown` is handled by the transport loop.
 pub fn dispatch(runtime: &Mutex<Runtime>, method: &str, params: &Value) -> Result<Value, RpcFailure> {
     match method {
@@ -602,6 +804,9 @@ pub fn dispatch(runtime: &Mutex<Runtime>, method: &str, params: &Value) -> Resul
         }
         "source.browse" => browse(&snapshot(runtime)?, params),
         "source.sync" => sync(&snapshot(runtime)?, params),
+        "source.open" => open(&snapshot(runtime)?, params),
+        "source.read" => read(&snapshot(runtime)?, params),
+        "source.close" => close(&snapshot(runtime)?, params),
         _ => Err(RpcFailure::method_not_found(method)),
     }
 }
@@ -1364,5 +1569,272 @@ mod tests {
                 assert!(body.get("token").is_some());
             }
         }
+    }
+
+    // -----------------------------------------------------------------
+    // Open, read, close
+
+    const AUDIO: &[u8] = b"abcdefghijklmnop";
+
+    fn range_audio_server(data: Vec<u8>) -> TestServer {
+        TestServer::start(move |req| {
+            let range = req.headers.get("range").cloned().unwrap_or_default();
+            let parsed = range
+                .strip_prefix("bytes=")
+                .and_then(|rest| rest.split_once('-'))
+                .and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?)));
+            let Some((start, end)) = parsed else {
+                return response("400 Bad Request", &[], "");
+            };
+            if start >= data.len() {
+                return response("416 Range Not Satisfiable", &[], "");
+            }
+            let end = end.min(data.len() - 1);
+            let slice = &data[start..=end];
+            let mut out = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                data.len(),
+                slice.len()
+            )
+            .into_bytes();
+            out.extend_from_slice(slice);
+            out
+        })
+    }
+
+    fn feed_with_media(media_url: &str, media_len: u64, extra: &str) -> String {
+        format!(
+            r#"<?xml version="1.0"?><rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd" xmlns:podcast="https://podcastindex.org/namespace/1.0" xmlns:psc="http://podlove.org/simple-chapters"><channel><title>Test Show</title><itunes:author>Ann Host</itunes:author><item><title>Ep 1</title><guid>ep-1</guid><itunes:duration>120</itunes:duration><enclosure url="{media_url}" type="audio/mpeg" length="{media_len}"/>{extra}</item></channel></rss>"#
+        )
+    }
+
+    fn open_track(runtime: &Mutex<Runtime>, feed_url: &str) -> Value {
+        let collection = keys::show_id(feed_url);
+        let page = dispatch(
+            runtime,
+            "source.sync",
+            &json!({"collection": collection, "token": null, "cursor": null}),
+        )
+        .unwrap();
+        let key = page["tracks"][0]["key"].as_str().unwrap().to_string();
+        dispatch(runtime, "source.open", &json!({"key": key})).unwrap()
+    }
+
+    #[test]
+    fn open_probes_and_read_serves_exact_ranges() {
+        let audio = range_audio_server(AUDIO.to_vec());
+        let media_url = audio.url("/ep.mp3");
+        let xml = feed_with_media(&media_url, AUDIO.len() as u64, "");
+        let feed_server = TestServer::start(move |_| response("200 OK", &[], &xml));
+        let feed_url = feed_server.url("/feed.xml");
+        let dir = TempDir::new();
+        subscribe_raw(&dir.0, &feed_url, "Test Show");
+        let runtime = ready(&dir.0, json!([]), json!({}));
+
+        let opened = open_track(&runtime, &feed_url);
+        assert_eq!(opened["stream"], "s1");
+        assert_eq!(opened["hint"], "mp3");
+        assert_eq!(opened["length"], 16);
+        assert_eq!(opened["seekable"], true);
+        assert_eq!(opened["live"], false);
+        assert_eq!(opened["buffer"], "ahead");
+        assert!(opened.get("duration_ms").is_none());
+        assert!(opened.get("chapters").is_none());
+
+        let read = |offset: u64, len: usize| {
+            dispatch(
+                &runtime,
+                "source.read",
+                &json!({"stream": "s1", "offset": offset, "len": len}),
+            )
+            .unwrap()["data"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(read(4, 4), wire::base64_encode(b"efgh"));
+        assert_eq!(read(12, 10), wire::base64_encode(b"mnop"));
+        assert_eq!(read(16, 4), "");
+        assert_eq!(read(0, 0), "");
+
+        let closed = dispatch(&runtime, "source.close", &json!({"stream": "s1"})).unwrap();
+        assert_eq!(closed, Value::Null);
+        let failed = dispatch(
+            &runtime,
+            "source.read",
+            &json!({"stream": "s1", "offset": 0, "len": 4}),
+        )
+        .unwrap_err();
+        assert!(failed.message.contains("not open"), "{}", failed.message);
+        assert_eq!(
+            dispatch(&runtime, "source.close", &json!({"stream": "s1"})).unwrap(),
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn open_adds_duration_and_chapters_only_when_features_are_listed() {
+        let audio = range_audio_server(AUDIO.to_vec());
+        let media_url = audio.url("/ep.mp3");
+        let extra = r#"<psc:chapters><psc:chapter start="00:00:01" title="Intro"/><psc:chapter start="00:00:30" title="Body"/><psc:chapter start="00:00:10" title=""/></psc:chapters>"#;
+        let xml = feed_with_media(&media_url, AUDIO.len() as u64, extra);
+        let feed_server = TestServer::start(move |_| response("200 OK", &[], &xml));
+        let feed_url = feed_server.url("/feed.xml");
+        let dir = TempDir::new();
+        subscribe_raw(&dir.0, &feed_url, "Test Show");
+        let runtime = ready(
+            &dir.0,
+            json!(["open-duration", "chapters"]),
+            json!({}),
+        );
+
+        let opened = open_track(&runtime, &feed_url);
+        assert_eq!(opened["duration_ms"], 120_000);
+        assert_eq!(
+            opened["chapters"],
+            json!([
+                {"start_ms": 1000, "title": "Intro"},
+                {"start_ms": 30000, "title": "Body"}
+            ])
+        );
+        // A blank chapter title is dropped, not sent as an empty title.
+        assert_eq!(opened["chapters"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn open_refreshes_the_feed_once_when_the_enclosure_is_gone() {
+        let audio = TestServer::start(|req| match req.target.as_str() {
+            "/old.mp3" => response("404 Not Found", &[], ""),
+            "/new.mp3" => {
+                let data = AUDIO.to_vec();
+                let range = req.headers.get("range").cloned().unwrap_or_default();
+                let start = range
+                    .strip_prefix("bytes=")
+                    .and_then(|r| r.split_once('-'))
+                    .and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?)))
+                    .unwrap_or((0, 15));
+                let end = start.1.min(data.len() - 1);
+                let slice = &data[start.0..=end];
+                let mut out = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    start.0,
+                    data.len(),
+                    slice.len()
+                )
+                .into_bytes();
+                out.extend_from_slice(slice);
+                out
+            }
+            _ => response("404 Not Found", &[], ""),
+        });
+        let old_url = audio.url("/old.mp3");
+        let new_url = audio.url("/new.mp3");
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let first_xml = feed_with_media(&old_url, AUDIO.len() as u64, "");
+        let second_xml = feed_with_media(&new_url, AUDIO.len() as u64, "");
+        let feed_calls = std::sync::Arc::clone(&calls);
+        let feed_server = TestServer::start(move |_| {
+            let n = feed_calls.fetch_add(1, Ordering::Relaxed);
+            let body = if n == 0 { &first_xml } else { &second_xml };
+            response("200 OK", &[], body)
+        });
+        let feed_url = feed_server.url("/feed.xml");
+        let dir = TempDir::new();
+        subscribe_raw(&dir.0, &feed_url, "Test Show");
+        let runtime = ready(&dir.0, json!([]), json!({}));
+
+        let opened = open_track(&runtime, &feed_url);
+        assert_eq!(opened["seekable"], true);
+        assert_eq!(opened["length"], 16);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        let data = dispatch(
+            &runtime,
+            "source.read",
+            &json!({"stream": opened["stream"], "offset": 0, "len": 4}),
+        )
+        .unwrap();
+        assert_eq!(data["data"], wire::base64_encode(b"abcd"));
+
+        let state = runtime.lock().unwrap();
+        let row = state
+            .store
+            .as_ref()
+            .unwrap()
+            .episode_by_key(&keys::episode_key(&feed_url, "ep-1"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.enclosure_url.as_deref(), Some(new_url.as_str()));
+    }
+
+    #[test]
+    fn open_without_range_support_is_not_seekable_and_learns_the_length() {
+        let audio = TestServer::start(|_| response("200 OK", &[], "abcd"));
+        let media_url = audio.url("/ep.mp3");
+        let xml = feed_with_media(&media_url, 0, "");
+        let feed_server = TestServer::start(move |_| response("200 OK", &[], &xml));
+        let feed_url = feed_server.url("/feed.xml");
+        let dir = TempDir::new();
+        subscribe_raw(&dir.0, &feed_url, "Test Show");
+        let runtime = ready(&dir.0, json!([]), json!({}));
+
+        let opened = open_track(&runtime, &feed_url);
+        assert_eq!(opened["seekable"], false);
+        assert_eq!(opened["length"], 4);
+
+        let first = dispatch(
+            &runtime,
+            "source.read",
+            &json!({"stream": "s1", "offset": 0, "len": 4}),
+        )
+        .unwrap();
+        assert_eq!(first["data"], wire::base64_encode(b"abcd"));
+
+        let later = dispatch(
+            &runtime,
+            "source.read",
+            &json!({"stream": "s1", "offset": 2, "len": 2}),
+        )
+        .unwrap_err();
+        assert!(later.message.contains("ignored the byte range"), "{}", later.message);
+
+        let state = runtime.lock().unwrap();
+        let row = state
+            .store
+            .as_ref()
+            .unwrap()
+            .episode_by_key(&keys::episode_key(&feed_url, "ep-1"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.length, Some(4));
+    }
+
+    #[test]
+    fn open_and_read_reject_bad_input() {
+        let dir = TempDir::new();
+        let runtime = ready(&dir.0, json!([]), json!({}));
+
+        let bad_key = dispatch(&runtime, "source.open", &json!({"key": "nope"})).unwrap_err();
+        assert_eq!(bad_key.code, wire::INVALID_PARAMS);
+        let unknown = dispatch(
+            &runtime,
+            "source.open",
+            &json!({"key": "ep:aaaaaaaaaaaaaaaaaaaaaaaa:bbbbbbbbbbbbbbbbbbbbbbbb"}),
+        )
+        .unwrap_err();
+        assert_eq!(unknown.code, wire::FAILURE);
+        assert!(unknown.message.contains("Unknown track key"), "{}", unknown.message);
+
+        let missing = dispatch(&runtime, "source.read", &json!({"stream": "s9"})).unwrap_err();
+        assert_eq!(missing.code, wire::FAILURE);
+        assert!(missing.message.contains("not open"), "{}", missing.message);
+
+        let no_stream = dispatch(&runtime, "source.read", &json!({})).unwrap_err();
+        assert_eq!(no_stream.code, wire::INVALID_PARAMS);
+
+        assert_eq!(
+            dispatch(&runtime, "source.close", &json!({})).unwrap(),
+            Value::Null
+        );
     }
 }
