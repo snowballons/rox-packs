@@ -234,7 +234,6 @@ pub fn node_entry(
 pub fn section(
     features: &Features,
     title: &str,
-    subtitle: Option<&str>,
     entries: Vec<Value>,
     tiles: bool,
 ) -> Vec<Value> {
@@ -243,9 +242,6 @@ pub fn section(
     }
     let mut heading = serde_json::Map::new();
     heading.insert("title".to_string(), Value::String(clip(title)));
-    if let Some(subtitle) = subtitle.filter(|text| !text.is_empty()) {
-        heading.insert("subtitle".to_string(), Value::String(clip(subtitle)));
-    }
     if tiles && features.has("tiles") {
         heading.insert("layout".to_string(), Value::String("tiles".to_string()));
     }

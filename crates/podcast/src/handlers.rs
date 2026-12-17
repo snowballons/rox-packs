@@ -569,12 +569,9 @@ fn browse_home(state: &State) -> Result<Value, RpcFailure> {
         .take(HOME_SHELF)
         .map(|show| show_node(state, show, true))
         .collect();
-    let sub_subtitle = (subs.len() > HOME_SHELF)
-        .then(|| format!("Showing {HOME_SHELF} of {} subscriptions", subs.len()));
     let mut entries = wire::section(
         &state.features,
         "Subscribed Podcasts",
-        sub_subtitle.as_deref(),
         sub_nodes,
         true,
     );
@@ -593,12 +590,9 @@ fn browse_home(state: &State) -> Result<Value, RpcFailure> {
             "Top Charts ({})",
             state.config.country.to_ascii_uppercase()
         );
-        let chart_subtitle = (shows.len() > HOME_SHELF)
-            .then(|| format!("Showing {HOME_SHELF} of {} shows", shows.len()));
         entries.extend(wire::section(
             &state.features,
             &heading,
-            chart_subtitle.as_deref(),
             top_nodes,
             true,
         ));
@@ -2756,10 +2750,7 @@ mod tests {
         let page = dispatch(&runtime, "source.browse", &json!({"node": "home"})).unwrap();
         let entries = page["entries"].as_array().unwrap();
         assert_eq!(entries[0]["section"]["title"], "Subscribed Podcasts");
-        assert_eq!(
-            entries[0]["section"]["subtitle"],
-            "Showing 12 of 14 subscriptions"
-        );
+        assert!(entries[0]["section"].get("subtitle").is_none());
         assert_eq!(entries[0]["section"]["layout"], "tiles");
         // 1 heading + 12 show nodes.
         assert_eq!(entries.len(), 13);
