@@ -96,8 +96,14 @@ mod tests {
 
     #[test]
     fn keys_trim_outer_spaces_only() {
-        assert_eq!(clean_key("  https://example.com/a  "), clean_key("https://example.com/a"));
-        assert_ne!(clean_key("https://example.com/a"), clean_key("https://example.com/A"));
+        assert_eq!(
+            clean_key("  https://example.com/a  "),
+            clean_key("https://example.com/a")
+        );
+        assert_ne!(
+            clean_key("https://example.com/a"),
+            clean_key("https://example.com/A")
+        );
         assert_ne!(
             clean_key("https://example.com/a?x=1&y=2"),
             clean_key("https://example.com/a?y=2&x=1")

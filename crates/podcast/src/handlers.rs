@@ -171,7 +171,9 @@ fn resolve_download_dir(raw: Option<&Path>, data_dir: &Path) -> Option<PathBuf> 
 fn snapshot(runtime: &Mutex<Runtime>) -> Result<State, RpcFailure> {
     let guard = runtime.lock().unwrap_or_else(|e| e.into_inner());
     if !guard.ready {
-        return Err(RpcFailure::failure("Plugin is not ready; hello was not called"));
+        return Err(RpcFailure::failure(
+            "Plugin is not ready; hello was not called",
+        ));
     }
     let store = guard
         .store
@@ -394,7 +396,9 @@ fn track_value(
             duration_ms: row.duration_ms,
             codec: &row.codec,
             bitrate_kbps: row.bitrate_kbps,
-            published: include_published.then_some(row.published.as_deref()).flatten(),
+            published: include_published
+                .then_some(row.published.as_deref())
+                .flatten(),
             go_to_album: Some(show_album_body(state, show)),
             flags,
         },
@@ -569,12 +573,7 @@ fn browse_home(state: &State) -> Result<Value, RpcFailure> {
         .take(HOME_SHELF)
         .map(|show| show_node(state, show, true))
         .collect();
-    let mut entries = wire::section(
-        &state.features,
-        "Subscribed Podcasts",
-        sub_nodes,
-        true,
-    );
+    let mut entries = wire::section(&state.features, "Subscribed Podcasts", sub_nodes, true);
 
     // A slow or failed charts call drops the shelf; subscriptions stay.
     if let Ok(shows) = load_charts(state) {
@@ -586,16 +585,8 @@ fn browse_home(state: &State) -> Result<Value, RpcFailure> {
                 directory_show_node(state, show, subscribed)
             })
             .collect();
-        let heading = format!(
-            "Top Charts ({})",
-            state.config.country.to_ascii_uppercase()
-        );
-        entries.extend(wire::section(
-            &state.features,
-            &heading,
-            top_nodes,
-            true,
-        ));
+        let heading = format!("Top Charts ({})", state.config.country.to_ascii_uppercase());
+        entries.extend(wire::section(&state.features, &heading, top_nodes, true));
     }
     Ok(wire::page(
         &state.features,
@@ -718,7 +709,10 @@ fn browse_subscriptions(state: &State) -> Result<Value, RpcFailure> {
             &[],
         ));
     }
-    let entries: Vec<Value> = subs.iter().map(|show| show_node(state, show, true)).collect();
+    let entries: Vec<Value> = subs
+        .iter()
+        .map(|show| show_node(state, show, true))
+        .collect();
     Ok(wire::page(
         &state.features,
         entries,
@@ -796,9 +790,13 @@ fn browse_show(state: &State, show_key: &str, params: &Value) -> Result<Value, R
         })?;
 
     let options = state.config.parse_options();
-    let refresh = state
-        .refresher
-        .refresh(&state.store, &feed_url, false, BROWSE_FEED_TIMEOUT, &options);
+    let refresh = state.refresher.refresh(
+        &state.store,
+        &feed_url,
+        false,
+        BROWSE_FEED_TIMEOUT,
+        &options,
+    );
 
     let mut notice: Option<(&str, &str)> = None;
     match &refresh {
@@ -838,9 +836,7 @@ fn browse_show(state: &State, show_key: &str, params: &Value) -> Result<Value, R
         None | Some("newest") => "newest",
         Some("oldest") => "oldest",
         Some(other) => {
-            return Err(RpcFailure::invalid_params(format!(
-                "Unknown view: {other}"
-            )));
+            return Err(RpcFailure::invalid_params(format!("Unknown view: {other}")));
         }
     };
 
@@ -902,9 +898,7 @@ fn browse(state: &State, params: &Value) -> Result<Value, RpcFailure> {
             if let Some(show_key) = keys::show_key_of_id(id) {
                 browse_show(state, show_key, params)
             } else {
-                Err(RpcFailure::invalid_params(format!(
-                    "Unknown node: {id}"
-                )))
+                Err(RpcFailure::invalid_params(format!("Unknown node: {id}")))
             }
         }
     }
@@ -1031,11 +1025,8 @@ fn open(state: &State, params: &Value) -> Result<Value, RpcFailure> {
             };
             if length_ok {
                 let chapters = stream::chapters_from_json(row.chapters.as_deref());
-                let instance = stream::StreamInstance::file(
-                    path.clone(),
-                    Some(size),
-                    chapters.clone(),
-                );
+                let instance =
+                    stream::StreamInstance::file(path.clone(), Some(size), chapters.clone());
                 let stream_id = state
                     .streams
                     .lock()
@@ -1074,9 +1065,8 @@ fn open(state: &State, params: &Value) -> Result<Value, RpcFailure> {
         .filter(|_| stream::chapters_from_json(row.chapters.as_deref()).is_empty());
     let (probe_result, fetched_chapters) = std::thread::scope(|scope| {
         let chapter_handle = if state.features.has("chapters") {
-            chapter_url.map(|target| {
-                scope.spawn(move || fetch_podcast_chapters(&state.http, &target))
-            })
+            chapter_url
+                .map(|target| scope.spawn(move || fetch_podcast_chapters(&state.http, &target)))
         } else {
             None
         };
@@ -1147,14 +1137,16 @@ fn open(state: &State, params: &Value) -> Result<Value, RpcFailure> {
                             Ok(probe)
                         }
                         stream::ProbeOutcome::Retry(message)
-                        | stream::ProbeOutcome::Fatal(message) => Err(RpcFailure::failure(format!(
-                            "Audio URL failed after feed refresh: {message}"
-                        ))),
+                        | stream::ProbeOutcome::Fatal(message) => Err(RpcFailure::failure(
+                            format!("Audio URL failed after feed refresh: {message}"),
+                        )),
                     }
                 }
             }
         })();
-        let fetched = chapter_handle.and_then(|handle| handle.join().ok()).flatten();
+        let fetched = chapter_handle
+            .and_then(|handle| handle.join().ok())
+            .flatten();
         (probe_result, fetched)
     });
     let probe = probe_result?;
@@ -1178,12 +1170,8 @@ fn open(state: &State, params: &Value) -> Result<Value, RpcFailure> {
             .set_episode_chapters(key, &stream::chapters_to_json(&fetched));
         chapters = fetched;
     }
-    let instance = stream::StreamInstance::new(
-        url.clone(),
-        length,
-        probe.seekable,
-        chapters.clone(),
-    );
+    let instance =
+        stream::StreamInstance::new(url.clone(), length, probe.seekable, chapters.clone());
     let stream_id = state
         .streams
         .lock()
@@ -1333,7 +1321,9 @@ fn resolve_url_show(state: &State, raw_url: &str, depth: usize) -> Result<ShowSu
             &collection_id,
             SEARCH_TIMEOUT,
         )
-        .map_err(|error| RpcFailure::failure(format!("Cannot resolve Apple Podcasts URL: {error}")))?
+        .map_err(|error| {
+            RpcFailure::failure(format!("Cannot resolve Apple Podcasts URL: {error}"))
+        })?
         .ok_or_else(|| RpcFailure::failure("Apple Podcasts show not found"))?;
         cache_directory_show(state, &show)?;
         return Ok(ShowSummary {
@@ -1346,7 +1336,10 @@ fn resolve_url_show(state: &State, raw_url: &str, depth: usize) -> Result<ShowSu
     }
 
     if let Some((feed_url, _key)) = state.store.find_show_by_url(url).map_err(storage)? {
-        let known = state.store.show_by_key(&keys::show_key(&feed_url)).map_err(storage)?;
+        let known = state
+            .store
+            .show_by_key(&keys::show_key(&feed_url))
+            .map_err(storage)?;
         return Ok(known.unwrap_or_else(|| ShowSummary {
             feed_url,
             title: String::new(),
@@ -1374,9 +1367,15 @@ fn resolve_url_show(state: &State, raw_url: &str, depth: usize) -> Result<ShowSu
 
     // A redirect may land on a show already stored under its original URL.
     if response.final_url != url
-        && let Some((feed_url, _key)) = state.store.find_show_by_url(&response.final_url).map_err(storage)?
+        && let Some((feed_url, _key)) = state
+            .store
+            .find_show_by_url(&response.final_url)
+            .map_err(storage)?
     {
-        let known = state.store.show_by_key(&keys::show_key(&feed_url)).map_err(storage)?;
+        let known = state
+            .store
+            .show_by_key(&keys::show_key(&feed_url))
+            .map_err(storage)?;
         if let Some(known) = known {
             return Ok(known);
         }
@@ -1389,20 +1388,17 @@ fn resolve_url_show(state: &State, raw_url: &str, depth: usize) -> Result<ShowSu
             ));
         }
         let html = String::from_utf8_lossy(&response.body);
-        let alternate = directory::html_alternate_feed(&html, &response.final_url).ok_or_else(|| {
-            RpcFailure::failure("Cannot parse feed URL: page has no RSS alternate link")
-        })?;
+        let alternate =
+            directory::html_alternate_feed(&html, &response.final_url).ok_or_else(|| {
+                RpcFailure::failure("Cannot parse feed URL: page has no RSS alternate link")
+            })?;
         return resolve_url_show(state, &alternate, depth + 1);
     }
 
     let options = state.config.parse_options();
-    let parsed = feed::parse_feed_bytes(
-        &response.body,
-        response.charset().as_deref(),
-        url,
-        &options,
-    )
-    .map_err(|error| RpcFailure::failure(format!("Cannot parse feed URL: {error}")))?;
+    let parsed =
+        feed::parse_feed_bytes(&response.body, response.charset().as_deref(), url, &options)
+            .map_err(|error| RpcFailure::failure(format!("Cannot parse feed URL: {error}")))?;
 
     // A feed with the same podcast:guid as a known show is that show.
     if let Some(guid) = parsed.podcast_guid.as_deref()
@@ -1425,9 +1421,8 @@ fn resolve_url_show(state: &State, raw_url: &str, depth: usize) -> Result<ShowSu
         .filter(|candidate| http::check_http_url(candidate).is_ok())
         .map(str::to_string)
         .or_else(|| {
-            (response.final_url != feed_url
-                && http::check_http_url(&response.final_url).is_ok())
-            .then(|| response.final_url.clone())
+            (response.final_url != feed_url && http::check_http_url(&response.final_url).is_ok())
+                .then(|| response.final_url.clone())
         });
     state
         .store
@@ -1519,14 +1514,30 @@ fn search(state: &State, params: &Value) -> Result<Value, RpcFailure> {
         .unwrap_or("")
         .trim();
     if query.is_empty() {
-        return Ok(wire::page(&state.features, Vec::new(), None, None, &[], None, &[]));
+        return Ok(wire::page(
+            &state.features,
+            Vec::new(),
+            None,
+            None,
+            &[],
+            None,
+            &[],
+        ));
     }
 
     if query.starts_with("http://") || query.starts_with("https://") {
         let show = resolve_url_show(state, query, 0)?;
         let subscribed = state.store.is_subscribed(&show.feed_url).unwrap_or(false);
         let node = show_node(state, &show, subscribed);
-        return Ok(wire::page(&state.features, vec![node], None, None, &[], None, &[]));
+        return Ok(wire::page(
+            &state.features,
+            vec![node],
+            None,
+            None,
+            &[],
+            None,
+            &[],
+        ));
     }
 
     let view = match params.get("view").and_then(Value::as_str) {
@@ -1534,9 +1545,7 @@ fn search(state: &State, params: &Value) -> Result<Value, RpcFailure> {
         Some("shows") => "shows",
         Some("episodes") => "episodes",
         Some(other) => {
-            return Err(RpcFailure::invalid_params(format!(
-                "Unknown view: {other}"
-            )));
+            return Err(RpcFailure::invalid_params(format!("Unknown view: {other}")));
         }
     };
     let criteria = SearchCriteria::parse(params);
@@ -1550,7 +1559,9 @@ fn search(state: &State, params: &Value) -> Result<Value, RpcFailure> {
             let http = state.http.clone();
             let itunes = state.directory.itunes.clone();
             let query = query.to_string();
-            scope.spawn(move || directory::apple_search(&http, &itunes, &query, None, SEARCH_TIMEOUT))
+            scope.spawn(move || {
+                directory::apple_search(&http, &itunes, &query, None, SEARCH_TIMEOUT)
+            })
         });
         let local_result = if want_local {
             state
@@ -1627,11 +1638,7 @@ fn search(state: &State, params: &Value) -> Result<Value, RpcFailure> {
     } else {
         entries[offset..total.min(offset + wire::PAGE_SIZE)].to_vec()
     };
-    let views: &[(&str, &str)] = &[
-        ("all", "All"),
-        ("shows", "Shows"),
-        ("episodes", "Episodes"),
-    ];
+    let views: &[(&str, &str)] = &[("all", "All"), ("shows", "Shows"), ("episodes", "Episodes")];
     let fields: &[(&str, &str, &str)] = &[("published", "Published", "date")];
     Ok(wire::page(
         &state.features,
@@ -1723,7 +1730,9 @@ fn cover(state: &State, params: &Value) -> Result<Value, RpcFailure> {
 
 fn valid_web_link(url: &str) -> Option<String> {
     let trimmed = url.trim();
-    http::check_http_url(trimmed).ok().map(|_| trimmed.to_string())
+    http::check_http_url(trimmed)
+        .ok()
+        .map(|_| trimmed.to_string())
 }
 
 fn link(state: &State, params: &Value) -> Result<Value, RpcFailure> {
@@ -1766,7 +1775,9 @@ fn decode_entity(entity: &str) -> Option<String> {
         "apos" => Some("'".to_string()),
         "nbsp" => Some(" ".to_string()),
         other => {
-            let number = other.strip_prefix("#x").or_else(|| other.strip_prefix("#X"))?;
+            let number = other
+                .strip_prefix("#x")
+                .or_else(|| other.strip_prefix("#X"))?;
             let code = u32::from_str_radix(number, 16).ok()?;
             char::from_u32(code).map(|c| c.to_string())
         }
@@ -1775,7 +1786,10 @@ fn decode_entity(entity: &str) -> Option<String> {
 
 fn decode_numeric_entity(entity: &str) -> Option<String> {
     let number = entity.strip_prefix('#')?;
-    let code = if let Some(hex) = number.strip_prefix('x').or_else(|| number.strip_prefix('X')) {
+    let code = if let Some(hex) = number
+        .strip_prefix('x')
+        .or_else(|| number.strip_prefix('X'))
+    {
         u32::from_str_radix(hex, 16).ok()?
     } else {
         number.parse::<u32>().ok()?
@@ -1973,18 +1987,14 @@ fn lyrics(state: &State, params: &Value) -> Result<Value, RpcFailure> {
     {
         return Ok(json!({ "text": cached, "synced": false }));
     }
-    if let Some(url) = row.transcript_url.as_deref() {
-        if let Some(text) = fetch_podcast_transcript(&state.http, url) {
-            let _ = state.store.set_episode_transcript(&row.key, &text);
-            return Ok(json!({ "text": text, "synced": false }));
-        }
+    if let Some(url) = row.transcript_url.as_deref()
+        && let Some(text) = fetch_podcast_transcript(&state.http, url)
+    {
+        let _ = state.store.set_episode_transcript(&row.key, &text);
+        return Ok(json!({ "text": text, "synced": false }));
     }
 
-    let Some(text) = row
-        .summary
-        .as_deref()
-        .and_then(lyrics_text)
-    else {
+    let Some(text) = row.summary.as_deref().and_then(lyrics_text) else {
         return Ok(Value::Null);
     };
     Ok(json!({ "text": text, "synced": false }))
@@ -2020,13 +2030,10 @@ fn subscribe_action(state: &State, items: &[String]) -> Result<Value, RpcFailure
         let mut show = state.store.show_by_key(show_key).map_err(storage)?;
         if show.as_ref().is_none_or(|show| show.title.is_empty()) {
             // A feed URL with no cached title: fetch it once.
-            let _ = state.refresher.refresh(
-                &state.store,
-                &feed_url,
-                true,
-                SEARCH_TIMEOUT,
-                &options,
-            );
+            let _ =
+                state
+                    .refresher
+                    .refresh(&state.store, &feed_url, true, SEARCH_TIMEOUT, &options);
             show = state.store.show_by_key(show_key).map_err(storage)?;
         }
         let show = show.unwrap_or_else(|| ShowSummary {
@@ -2102,25 +2109,24 @@ fn download_action(state: &State, items: &[String]) -> Result<Value, RpcFailure>
     let max_episodes = state.config.max_episodes as usize;
     let mut seen: HashSet<String> = HashSet::new();
     let mut work: Vec<jobs::DownloadItem> = Vec::new();
-    let mut push_row = |row: EpisodeRow, seen: &mut HashSet<String>, work: &mut Vec<jobs::DownloadItem>| {
-        if !episode_flags(&row).iter().any(|flag| flag == "downloaded") {
-            if let Some(url) = row
-                .enclosure_url
-                .as_deref()
-                .map(str::trim)
-                .filter(|url| !url.is_empty())
+    let push_row =
+        |row: EpisodeRow, seen: &mut HashSet<String>, work: &mut Vec<jobs::DownloadItem>| {
+            if !episode_flags(&row).iter().any(|flag| flag == "downloaded")
+                && let Some(url) = row
+                    .enclosure_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|url| !url.is_empty())
+                && seen.insert(row.key.clone())
             {
-                if seen.insert(row.key.clone()) {
-                    work.push(jobs::DownloadItem {
-                        key: row.key.clone(),
-                        title: row.title.clone(),
-                        url: url.to_string(),
-                        show_key: row.show_key.clone(),
-                    });
-                }
+                work.push(jobs::DownloadItem {
+                    key: row.key.clone(),
+                    title: row.title.clone(),
+                    url: url.to_string(),
+                    show_key: row.show_key.clone(),
+                });
             }
-        }
-    };
+        };
 
     for item in items {
         if item.starts_with(keys::EPISODE_PREFIX) {
@@ -2175,12 +2181,13 @@ fn remove_download_action(state: &State, items: &[String]) -> Result<Value, RpcF
         };
         let path = PathBuf::from(stored_path);
         if !jobs::is_inside_root(&root, &path) {
-            return Err(RpcFailure::failure("Refusing to remove a file outside the download folder"));
+            return Err(RpcFailure::failure(
+                "Refusing to remove a file outside the download folder",
+            ));
         }
         if path.is_file() {
-            std::fs::remove_file(&path).map_err(|error| {
-                RpcFailure::failure(format!("Cannot remove download: {error}"))
-            })?;
+            std::fs::remove_file(&path)
+                .map_err(|error| RpcFailure::failure(format!("Cannot remove download: {error}")))?;
         }
         state
             .store
@@ -2332,10 +2339,7 @@ fn flags(state: &State, params: &Value) -> Result<Value, RpcFailure> {
     let mut flags = serde_json::Map::new();
     for item in action_items(params) {
         if let Some(show_key) = keys::show_key_of_id(&item) {
-            let subscribed = state
-                .store
-                .is_subscribed_key(show_key)
-                .map_err(storage)?;
+            let subscribed = state.store.is_subscribed_key(show_key).map_err(storage)?;
             flags.insert(
                 item,
                 if subscribed {
@@ -2381,7 +2385,11 @@ fn job_cancel(state: &State, params: &Value) -> Result<Value, RpcFailure> {
 }
 
 /// Dispatch one request. `shutdown` is handled by the transport loop.
-pub fn dispatch(runtime: &Mutex<Runtime>, method: &str, params: &Value) -> Result<Value, RpcFailure> {
+pub fn dispatch(
+    runtime: &Mutex<Runtime>,
+    method: &str,
+    params: &Value,
+) -> Result<Value, RpcFailure> {
     match method {
         "hello" => {
             let mut state = runtime.lock().unwrap_or_else(|e| e.into_inner());
@@ -2550,8 +2558,14 @@ mod tests {
     fn locale_region_is_used_only_when_country_is_missing() {
         let locale = "en-CA";
         assert_eq!(parse_config(&json!({}), locale).country, "ca");
-        assert_eq!(parse_config(&json!({"country": "gb"}), locale).country, "gb");
-        assert_eq!(parse_config(&json!({"country": "bad"}), locale).country, "us");
+        assert_eq!(
+            parse_config(&json!({"country": "gb"}), locale).country,
+            "gb"
+        );
+        assert_eq!(
+            parse_config(&json!({"country": "bad"}), locale).country,
+            "us"
+        );
         assert_eq!(parse_config(&json!({}), "zh-Hans").country, "us");
     }
 
@@ -2649,10 +2663,17 @@ mod tests {
     fn roots_hide_optional_fields_when_features_are_absent() {
         let dir = TempDir::new();
         let runtime = ready(&dir.0, json!([]), json!({}));
-        let page = dispatch(&runtime, "source.browse", &json!({"node": null, "cursor": null}))
-            .unwrap();
+        let page = dispatch(
+            &runtime,
+            "source.browse",
+            &json!({"node": null, "cursor": null}),
+        )
+        .unwrap();
 
-        assert_eq!(page.as_object().unwrap().keys().collect::<Vec<_>>(), vec!["cursor", "entries"]);
+        assert_eq!(
+            page.as_object().unwrap().keys().collect::<Vec<_>>(),
+            vec!["cursor", "entries"]
+        );
         assert_eq!(page["cursor"], Value::Null);
         let entries = page["entries"].as_array().unwrap();
         assert_eq!(entries.len(), 5);
@@ -2696,7 +2717,12 @@ mod tests {
         let page = dispatch(&runtime, "source.browse", &json!({"node": "subs"})).unwrap();
         assert_eq!(page["entries"], json!([]));
         assert_eq!(page["notice"]["kind"], "info");
-        assert!(page["notice"]["text"].as_str().unwrap().contains("Keep in the Library"));
+        assert!(
+            page["notice"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Keep in the Library")
+        );
 
         // Without the notice feature the field is omitted.
         let dir = TempDir::new();
@@ -2772,11 +2798,7 @@ mod tests {
         let server = TestServer::start(|_| response("200 OK", &[], FEED_XML));
         let feed_url = server.url("/feed.xml");
         subscribe_raw(&dir.0, &feed_url, "Test Show");
-        let runtime = ready(
-            &dir.0,
-            json!(all_features()),
-            json!({"max_episodes": 300}),
-        );
+        let runtime = ready(&dir.0, json!(all_features()), json!({"max_episodes": 300}));
 
         let show_id = keys::show_id(&feed_url);
         let page = dispatch(&runtime, "source.browse", &json!({"node": show_id})).unwrap();
@@ -2923,7 +2945,12 @@ mod tests {
         .unwrap();
         assert_eq!(page["entries"].as_array().unwrap().len(), 2);
         assert_eq!(page["notice"]["kind"], "info");
-        assert!(page["notice"]["text"].as_str().unwrap().contains("cached episodes"));
+        assert!(
+            page["notice"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("cached episodes")
+        );
     }
 
     #[test]
@@ -2939,7 +2966,11 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(failed.code, wire::FAILURE);
-        assert!(failed.message.contains("Failed to fetch RSS"), "{}", failed.message);
+        assert!(
+            failed.message.contains("Failed to fetch RSS"),
+            "{}",
+            failed.message
+        );
     }
 
     #[test]
@@ -2972,11 +3003,7 @@ mod tests {
         let server = TestServer::start(move |_| response("200 OK", &[], &feed));
         let feed_url = server.url("/feed.xml");
         subscribe_raw(&dir.0, &feed_url, "Test Show");
-        let runtime = ready(
-            &dir.0,
-            json!(all_features()),
-            json!({"max_episodes": 500}),
-        );
+        let runtime = ready(&dir.0, json!(all_features()), json!({"max_episodes": 500}));
         let collection = keys::show_id(&feed_url);
         let show_key = keys::show_key(&feed_url);
         let expected_keys: Vec<String> = (0..105)
@@ -3153,10 +3180,14 @@ mod tests {
             ("source.browse", json!({"node": "home"})),
             ("source.browse", json!({"node": "subs"})),
             ("source.browse", json!({"node": show_id, "view": "newest"})),
-            ("source.sync", json!({"collection": show_id, "token": null, "cursor": null})),
+            (
+                "source.sync",
+                json!({"collection": show_id, "token": null, "cursor": null}),
+            ),
         ] {
             let result = dispatch(&runtime, method, &params).unwrap();
-            let encoded: Value = serde_json::from_slice(&wire::Response::ok(1, result).line()).unwrap();
+            let encoded: Value =
+                serde_json::from_slice(&wire::Response::ok(1, result).line()).unwrap();
             let body = &encoded["result"];
             if method == "source.browse" {
                 let page = &body.as_object().unwrap();
@@ -3170,8 +3201,19 @@ mod tests {
                     if entry.get("track").is_some() {
                         let track = entry["track"].as_object().unwrap();
                         for field in [
-                            "key", "title", "artist", "album_artist", "album", "genre", "year",
-                            "disc_no", "track_no", "duration_ms", "codec", "bitrate_kbps", "live",
+                            "key",
+                            "title",
+                            "artist",
+                            "album_artist",
+                            "album",
+                            "genre",
+                            "year",
+                            "disc_no",
+                            "track_no",
+                            "duration_ms",
+                            "codec",
+                            "bitrate_kbps",
+                            "live",
                         ] {
                             assert!(track.contains_key(field), "missing {field}");
                             assert!(!track[field].is_null(), "null {field}");
@@ -3298,11 +3340,7 @@ mod tests {
         let feed_url = feed_server.url("/feed.xml");
         let dir = TempDir::new();
         subscribe_raw(&dir.0, &feed_url, "Test Show");
-        let runtime = ready(
-            &dir.0,
-            json!(["open-duration", "chapters"]),
-            json!({}),
-        );
+        let runtime = ready(&dir.0, json!(["open-duration", "chapters"]), json!({}));
 
         let opened = open_track(&runtime, &feed_url);
         assert_eq!(opened["duration_ms"], 120_000);
@@ -3328,9 +3366,8 @@ mod tests {
         let chapter_url = chapter_server.url("/ep.chapters.json");
         let audio = range_audio_server(AUDIO.to_vec());
         let media_url = audio.url("/ep.mp3");
-        let extra = format!(
-            "<podcast:chapters url=\"{chapter_url}\" type=\"application/json+chapters\"/>"
-        );
+        let extra =
+            format!("<podcast:chapters url=\"{chapter_url}\" type=\"application/json+chapters\"/>");
         let xml = feed_with_media(&media_url, AUDIO.len() as u64, &extra);
         let feed_server = TestServer::start(move |_| response("200 OK", &[], &xml));
         let feed_url = feed_server.url("/feed.xml");
@@ -3450,7 +3487,11 @@ mod tests {
             &json!({"stream": "s1", "offset": 2, "len": 2}),
         )
         .unwrap_err();
-        assert!(later.message.contains("ignored the byte range"), "{}", later.message);
+        assert!(
+            later.message.contains("ignored the byte range"),
+            "{}",
+            later.message
+        );
 
         let state = runtime.lock().unwrap();
         let row = state
@@ -3477,7 +3518,11 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(unknown.code, wire::FAILURE);
-        assert!(unknown.message.contains("Unknown track key"), "{}", unknown.message);
+        assert!(
+            unknown.message.contains("Unknown track key"),
+            "{}",
+            unknown.message
+        );
 
         let missing = dispatch(&runtime, "source.read", &json!({"stream": "s9"})).unwrap_err();
         assert_eq!(missing.code, wire::FAILURE);
@@ -3536,7 +3581,10 @@ mod tests {
         .unwrap();
         let entries = page["entries"].as_array().unwrap();
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0]["node"]["id"], keys::show_id(&server.url("/feed.xml")));
+        assert_eq!(
+            entries[0]["node"]["id"],
+            keys::show_id(&server.url("/feed.xml"))
+        );
     }
 
     #[test]
@@ -3562,7 +3610,10 @@ mod tests {
         let page = dispatch(&runtime, "source.search", &json!({"query": "news"})).unwrap();
         let entries = page["entries"].as_array().unwrap();
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0]["node"]["id"], keys::show_id("https://example.com/dir.xml"));
+        assert_eq!(
+            entries[0]["node"]["id"],
+            keys::show_id("https://example.com/dir.xml")
+        );
         assert_eq!(entries[0]["node"]["title"], "Dir Show");
 
         let show = snapshot(&runtime)
@@ -3601,7 +3652,10 @@ mod tests {
         let page = dispatch(&runtime, "source.browse", &json!({"node": "charts"})).unwrap();
         let entries = page["entries"].as_array().unwrap();
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0]["node"]["id"], keys::show_id("https://example.com/top.xml"));
+        assert_eq!(
+            entries[0]["node"]["id"],
+            keys::show_id("https://example.com/top.xml")
+        );
         assert_eq!(entries[0]["node"]["title"], "Top Show");
 
         let cats = dispatch(&runtime, "source.browse", &json!({"node": "categories"})).unwrap();
@@ -3711,7 +3765,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(removed["flags"][&show_id], json!([]));
-        assert!(!snapshot(&runtime).unwrap().store.is_subscribed_key(&keys::show_key(&feed_url)).unwrap());
+        assert!(
+            !snapshot(&runtime)
+                .unwrap()
+                .store
+                .is_subscribed_key(&keys::show_key(&feed_url))
+                .unwrap()
+        );
 
         let added_again = dispatch(
             &runtime,
@@ -3720,7 +3780,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(added_again["flags"][&show_id], json!(["subscribed"]));
-        assert!(snapshot(&runtime).unwrap().store.is_subscribed(&feed_url).unwrap());
+        assert!(
+            snapshot(&runtime)
+                .unwrap()
+                .store
+                .is_subscribed(&feed_url)
+                .unwrap()
+        );
     }
 
     #[test]
@@ -3745,7 +3811,13 @@ mod tests {
         let second = dispatch(&runtime, "source.search", &json!({"query": other})).unwrap();
         assert_eq!(second["entries"][0]["node"]["id"], keys::show_id(&original));
         let state = snapshot(&runtime).unwrap();
-        assert!(state.store.show_by_key(&keys::show_key(&other)).unwrap().is_none());
+        assert!(
+            state
+                .store
+                .show_by_key(&keys::show_key(&other))
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -3769,7 +3841,12 @@ mod tests {
         .unwrap();
         assert_eq!(page["entries"], json!([]));
         assert_eq!(page["notice"]["kind"], "info");
-        assert!(page["notice"]["text"].as_str().unwrap().contains("none have audio"));
+        assert!(
+            page["notice"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("none have audio")
+        );
     }
 
     #[test]
@@ -3780,7 +3857,12 @@ mod tests {
         let charts = dispatch(&runtime, "source.browse", &json!({"node": "charts"})).unwrap();
         assert_eq!(charts["entries"], json!([]));
         assert_eq!(charts["notice"]["kind"], "info");
-        assert!(charts["notice"]["text"].as_str().unwrap().contains("directory"));
+        assert!(
+            charts["notice"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("directory")
+        );
 
         let genre = dispatch(
             &runtime,
@@ -3812,16 +3894,27 @@ mod tests {
         let page = dispatch(&runtime, "source.search", &json!({"query": "ep"})).unwrap();
         assert_eq!(page["view"], "all");
         assert_eq!(
-            page["views"].as_array().unwrap().iter().map(|v| v["id"].as_str().unwrap()).collect::<Vec<_>>(),
+            page["views"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
             vec!["all", "shows", "episodes"]
         );
         let entries = page["entries"].as_array().unwrap();
         assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0]["track"]["key"], keys::episode_key(&feed_url, "ep-2"));
+        assert_eq!(
+            entries[0]["track"]["key"],
+            keys::episode_key(&feed_url, "ep-2")
+        );
         assert_eq!(entries[0]["track"]["title"], "Ep 2");
         assert_eq!(entries[0]["track"]["artist"], "Ann Host");
         assert_eq!(entries[0]["track"]["album"], "Test Show");
-        assert_eq!(entries[1]["track"]["key"], keys::episode_key(&feed_url, "ep-1"));
+        assert_eq!(
+            entries[1]["track"]["key"],
+            keys::episode_key(&feed_url, "ep-1")
+        );
         assert_eq!(page["notice"]["kind"], "info");
         assert_eq!(page["fields"][0]["id"], "published");
 
@@ -4038,12 +4131,7 @@ mod tests {
         let show_id = keys::show_id(&feed_url);
 
         // Before download: every episode key is answered, with no flags.
-        let before = dispatch(
-            &runtime,
-            "source.flags",
-            &json!({"items": [key, show_id]}),
-        )
-        .unwrap();
+        let before = dispatch(&runtime, "source.flags", &json!({"items": [key, show_id]})).unwrap();
         assert_eq!(before["flags"][&key], json!([]));
         assert_eq!(before["flags"][&show_id], json!(["subscribed"]));
 
@@ -4079,15 +4167,13 @@ mod tests {
                 .iter()
                 .any(|entry| entry["node"]["id"] == "downloads")
         );
-        let downloads = dispatch(
-            &runtime,
-            "source.browse",
-            &json!({"node": "downloads"}),
-        )
-        .unwrap();
+        let downloads = dispatch(&runtime, "source.browse", &json!({"node": "downloads"})).unwrap();
         assert_eq!(downloads["entries"].as_array().unwrap().len(), 1);
         assert_eq!(downloads["entries"][0]["track"]["key"], key.as_str());
-        assert_eq!(downloads["entries"][0]["track"]["flags"], json!(["downloaded"]));
+        assert_eq!(
+            downloads["entries"][0]["track"]["flags"],
+            json!(["downloaded"])
+        );
 
         // The network is gone: open still plays the local file.
         drop(feed_server);
@@ -4117,12 +4203,7 @@ mod tests {
         assert!(!expected.exists());
         let after_remove = dispatch(&runtime, "source.flags", &json!({"items": [key]})).unwrap();
         assert_eq!(after_remove["flags"][&key], json!([]));
-        let empty = dispatch(
-            &runtime,
-            "source.browse",
-            &json!({"node": "downloads"}),
-        )
-        .unwrap();
+        let empty = dispatch(&runtime, "source.browse", &json!({"node": "downloads"})).unwrap();
         assert_eq!(empty["entries"], json!([]));
     }
 
@@ -4222,7 +4303,11 @@ mod tests {
             &json!({"action": "remove_download", "items": [key]}),
         )
         .unwrap_err();
-        assert!(failed.message.contains("outside the download folder"), "{}", failed.message);
+        assert!(
+            failed.message.contains("outside the download folder"),
+            "{}",
+            failed.message
+        );
         assert!(outside.is_file(), "the outside file must stay");
     }
 
@@ -4326,10 +4411,7 @@ mod tests {
         let done = wait_job(&runtime, &job);
         assert_eq!(done["finished"], true, "{done}");
         assert_eq!(done["total"], 1);
-        assert_eq!(
-            done["message"],
-            "Refreshed 1 podcasts: 1 changed, 0 failed"
-        );
+        assert_eq!(done["message"], "Refreshed 1 podcasts: 1 changed, 0 failed");
     }
 
     #[test]
@@ -4374,7 +4456,11 @@ mod tests {
         subscribe_raw(&dir.0, &feed_url, "Notes Show");
         let runtime = ready(&dir.0, json!([]), json!({}));
         let _ = sync_key(&runtime, &feed_url);
-        assert_eq!(transcript.requests(), 0, "listing must not fetch transcripts");
+        assert_eq!(
+            transcript.requests(),
+            0,
+            "listing must not fetch transcripts"
+        );
 
         let ep1 = keys::episode_key(&feed_url, "ep-1");
         let result = dispatch(&runtime, "source.lyrics", &json!({"key": ep1})).unwrap();
@@ -4435,7 +4521,11 @@ mod tests {
         let key = sync_key(&runtime, &feed_url);
 
         let failed = dispatch(&runtime, "source.open", &json!({"key": key})).unwrap_err();
-        assert!(failed.message.contains("changed length"), "{}", failed.message);
+        assert!(
+            failed.message.contains("changed length"),
+            "{}",
+            failed.message
+        );
         assert_eq!(calls.load(Ordering::Relaxed), 2);
 
         // The next open uses the new enclosure and its length.

@@ -300,11 +300,10 @@ impl Store {
                 let chapters: Vec<serde_json::Value> = ep
                     .chapters
                     .iter()
-                    .map(|c| {
-                        serde_json::json!({"start_ms": c.start_ms, "title": c.title})
-                    })
+                    .map(|c| serde_json::json!({"start_ms": c.start_ms, "title": c.title}))
                     .collect();
-                let chapters_json = serde_json::to_string(&chapters).unwrap_or_else(|_| "[]".to_string());
+                let chapters_json =
+                    serde_json::to_string(&chapters).unwrap_or_else(|_| "[]".to_string());
                 upsert.execute(rusqlite::params![
                     ep.key,
                     key,
@@ -790,7 +789,7 @@ impl Store {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let row = conn
             .query_row(
-                            "SELECT key, title, artist, album, genre, published, year, season,
+                "SELECT key, title, artist, album, genre, published, year, season,
                     episode_no, duration_ms, codec, bitrate_kbps, enclosure_url,
                     length, page_url, art_url, chapters, summary, downloaded_path,
                     show_key, guid, chapters_url, transcript_url, transcript
@@ -951,9 +950,7 @@ fn column_names(conn: &Connection, table: &str) -> Result<Vec<String>> {
 fn add_column_if_missing(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<()> {
     let names = column_names(conn, table)?;
     if !names.iter().any(|name| name == column) {
-        conn.execute_batch(&format!(
-            "ALTER TABLE {table} ADD COLUMN {column} {decl}"
-        ))?;
+        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))?;
     }
     Ok(())
 }
@@ -1172,7 +1169,12 @@ mod tests {
         let store = Store::open(dir.path()).unwrap();
         assert_eq!(store.user_version().unwrap(), SCHEMA_VERSION);
         assert!(store.subscription_feed_urls().unwrap().is_empty());
-        assert!(store.feed_cache("https://example.com/f.xml").unwrap().is_none());
+        assert!(
+            store
+                .feed_cache("https://example.com/f.xml")
+                .unwrap()
+                .is_none()
+        );
 
         // Reopen is a no-op migration.
         drop(store);
@@ -1292,7 +1294,10 @@ mod tests {
 
     #[test]
     fn text_to_body_falls_back_to_utf8() {
-        assert_eq!(text_to_body("Café"), "Café".chars().map(|c| c as u8).collect::<Vec<_>>());
+        assert_eq!(
+            text_to_body("Café"),
+            "Café".chars().map(|c| c as u8).collect::<Vec<_>>()
+        );
         assert_eq!(text_to_body("漢"), "漢".as_bytes());
     }
 
@@ -1317,8 +1322,8 @@ mod tests {
             max_episodes: 300,
             include_trailers: false,
         };
-        let parsed = crate::feed::parse_feed_bytes(xml.as_bytes(), None, feed_url, &options)
-            .unwrap();
+        let parsed =
+            crate::feed::parse_feed_bytes(xml.as_bytes(), None, feed_url, &options).unwrap();
         assert!(parsed.artwork.is_empty());
         store.save_feed(feed_url, &parsed, None).unwrap();
         let show = store.show_by_key(&show_key(feed_url)).unwrap().unwrap();

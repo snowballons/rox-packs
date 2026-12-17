@@ -83,12 +83,12 @@ pub fn redact_url(url: &str) -> String {
 pub fn charset_from_content_type(content_type: &str) -> Option<String> {
     for part in content_type.split(';').skip(1) {
         let part = part.trim();
-        if let Some((name, value)) = part.split_once('=') {
-            if name.trim().eq_ignore_ascii_case("charset") {
-                let value = value.trim().trim_matches('"').trim();
-                if !value.is_empty() {
-                    return Some(value.to_string());
-                }
+        if let Some((name, value)) = part.split_once('=')
+            && name.trim().eq_ignore_ascii_case("charset")
+        {
+            let value = value.trim().trim_matches('"').trim();
+            if !value.is_empty() {
+                return Some(value.to_string());
             }
         }
     }
@@ -246,9 +246,8 @@ impl HttpClient {
         let content_range = header_text(&response, "content-range");
         let content_length = header_text(&response, "content-length").and_then(|v| v.parse().ok());
 
-        let skip_body = want == 0
-            || !(status == 200 || status == 206)
-            || (status == 200 && start > 0);
+        let skip_body =
+            want == 0 || !(status == 200 || status == 206) || (status == 200 && start > 0);
         let body = if skip_body {
             Vec::new()
         } else {
@@ -292,7 +291,9 @@ impl HttpClient {
             .timeout_per_call(Some(timeout))
             .timeout_per_read(Some(timeout))
             .build();
-        let response = request.call().map_err(|error| DownloadError::Http(describe_error(error)))?;
+        let response = request
+            .call()
+            .map_err(|error| DownloadError::Http(describe_error(error)))?;
         let status = response.status().as_u16();
         if status != 200 {
             return Err(DownloadError::Http(HttpError::new(format!(
@@ -412,8 +413,8 @@ pub(crate) mod test_server {
     use std::collections::HashMap;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
 
@@ -541,7 +542,11 @@ pub(crate) mod test_server {
             out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
         }
         out.extend_from_slice(
-            format!("Content-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes(),
+            format!(
+                "Content-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .as_bytes(),
         );
         out.extend_from_slice(body);
         out
@@ -640,8 +645,16 @@ mod tests {
     #[test]
     fn non_http_schemes_never_reach_the_network() {
         let client = HttpClient::new();
-        assert!(client.get("file:///etc/passwd", &RequestOptions::default()).is_err());
-        assert!(client.get("ftp://example.com/a", &RequestOptions::default()).is_err());
+        assert!(
+            client
+                .get("file:///etc/passwd", &RequestOptions::default())
+                .is_err()
+        );
+        assert!(
+            client
+                .get("ftp://example.com/a", &RequestOptions::default())
+                .is_err()
+        );
     }
 
     #[test]
@@ -667,7 +680,11 @@ mod tests {
     #[test]
     fn request_headers_are_sent() {
         let server = TestServer::start(|req| {
-            let etag = req.headers.get("if-none-match").cloned().unwrap_or_default();
+            let etag = req
+                .headers
+                .get("if-none-match")
+                .cloned()
+                .unwrap_or_default();
             let since = req
                 .headers
                 .get("if-modified-since")
@@ -676,7 +693,10 @@ mod tests {
             response(
                 "200 OK",
                 &[],
-                &format!("etag={etag};since={since};ua={}", req.headers.get("user-agent").cloned().unwrap_or_default()),
+                &format!(
+                    "etag={etag};since={since};ua={}",
+                    req.headers.get("user-agent").cloned().unwrap_or_default()
+                ),
             )
         });
         let client = HttpClient::new();
@@ -777,7 +797,8 @@ mod tests {
 
     #[test]
     fn range_200_at_zero_is_bounded_and_at_later_offset_is_empty() {
-        let server = TestServer::start(|_| raw_response("200 OK", &[], &[1u8, 2, 3, 4, 5, 6, 7, 8]));
+        let server =
+            TestServer::start(|_| raw_response("200 OK", &[], &[1u8, 2, 3, 4, 5, 6, 7, 8]));
         let client = HttpClient::new();
         let answer = client
             .get_range(&server.url("/ep.mp3"), 0, 7, 4, Duration::from_secs(2))

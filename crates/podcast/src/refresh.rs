@@ -117,16 +117,15 @@ impl FeedRefresher {
                 let young = cached
                     .fetched_at
                     .is_some_and(|at| now_unix().saturating_sub(at) < CACHE_TTL_SECS);
-                if young {
-                    if let Some(body) = cached.body.as_deref() {
-                        if let Ok(feed) = feed::parse_feed_bytes(body, None, url, options) {
-                            return Ok(RefreshResult {
-                                feed,
-                                source: RefreshSource::Cached,
-                                fetched_at: cached.fetched_at.unwrap_or(0),
-                            });
-                        }
-                    }
+                if young
+                    && let Some(body) = cached.body.as_deref()
+                    && let Ok(feed) = feed::parse_feed_bytes(body, None, url, options)
+                {
+                    return Ok(RefreshResult {
+                        feed,
+                        source: RefreshSource::Cached,
+                        fetched_at: cached.fetched_at.unwrap_or(0),
+                    });
                 }
             }
         }
@@ -146,7 +145,9 @@ impl FeedRefresher {
             while guard.is_none() {
                 guard = entry.ready.wait(guard).unwrap_or_else(|e| e.into_inner());
             }
-            return guard.clone().unwrap_or_else(|| Err(RefreshError::new("fetch was cancelled")));
+            return guard
+                .clone()
+                .unwrap_or_else(|| Err(RefreshError::new("fetch was cancelled")));
         }
         let leader = {
             let map = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
@@ -426,7 +427,10 @@ mod tests {
             ]
         );
         assert_eq!(
-            store.feed_url_for_key(&store::show_key(&url)).unwrap().as_deref(),
+            store
+                .feed_url_for_key(&store::show_key(&url))
+                .unwrap()
+                .as_deref(),
             Some(url.as_str())
         );
     }
@@ -439,14 +443,20 @@ mod tests {
         let url = server.url(FEED_URL_PATH);
         let refresher = FeedRefresher::new();
 
-        assert_eq!(fetch(&refresher, &store, &url, false).unwrap().source, RefreshSource::Fresh);
+        assert_eq!(
+            fetch(&refresher, &store, &url, false).unwrap().source,
+            RefreshSource::Fresh
+        );
         let again = fetch(&refresher, &store, &url, false).unwrap();
         assert_eq!(again.source, RefreshSource::Cached);
         assert_eq!(again.feed.title, "Refresh Show");
         assert_eq!(server.requests(), 1);
 
         // Forced refresh asks the server again.
-        assert_eq!(fetch(&refresher, &store, &url, true).unwrap().source, RefreshSource::Fresh);
+        assert_eq!(
+            fetch(&refresher, &store, &url, true).unwrap().source,
+            RefreshSource::Fresh
+        );
         assert_eq!(server.requests(), 2);
     }
 

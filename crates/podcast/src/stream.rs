@@ -82,7 +82,9 @@ pub fn probe(http: &HttpClient, url: &str) -> ProbeOutcome {
                 seekable: false,
                 length: response.content_length,
             }),
-            401 | 403 | 404 => ProbeOutcome::Retry(format!("Upstream HTTP error: {}", response.status)),
+            401 | 403 | 404 => {
+                ProbeOutcome::Retry(format!("Upstream HTTP error: {}", response.status))
+            }
             416 => ProbeOutcome::Fatal("Upstream HTTP error: 416".to_string()),
             status => ProbeOutcome::Fatal(format!("Upstream HTTP error: {status}")),
         },
@@ -153,7 +155,10 @@ pub fn chapters_from_podcast_json(body: &str) -> Vec<Chapter> {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
         return Vec::new();
     };
-    let Some(items) = value.get("chapters").and_then(|chapters| chapters.as_array()) else {
+    let Some(items) = value
+        .get("chapters")
+        .and_then(|chapters| chapters.as_array())
+    else {
         return Vec::new();
     };
     let mut chapters = Vec::new();
@@ -193,9 +198,7 @@ pub fn chapters_from_podcast_json(body: &str) -> Vec<Chapter> {
 pub fn chapters_to_json(chapters: &[Chapter]) -> String {
     let items: Vec<serde_json::Value> = chapters
         .iter()
-        .map(|chapter| {
-            serde_json::json!({"start_ms": chapter.start_ms, "title": chapter.title})
-        })
+        .map(|chapter| serde_json::json!({"start_ms": chapter.start_ms, "title": chapter.title}))
         .collect();
     serde_json::to_string(&items).unwrap_or_else(|_| "[]".to_string())
 }
@@ -377,6 +380,11 @@ impl StreamRegistry {
     pub fn len(&self) -> usize {
         self.streams.len()
     }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.streams.is_empty()
+    }
 }
 
 #[cfg(test)]
@@ -413,8 +421,14 @@ mod tests {
         assert_eq!(
             chapters_from_podcast_json(body),
             vec![
-                Chapter { start_ms: 250, title: "Intro".into() },
-                Chapter { start_ms: 30_500, title: "Body".into() }
+                Chapter {
+                    start_ms: 250,
+                    title: "Intro".into()
+                },
+                Chapter {
+                    start_ms: 30_500,
+                    title: "Body".into()
+                }
             ]
         );
         assert!(chapters_from_podcast_json("not json").is_empty());
@@ -427,8 +441,14 @@ mod tests {
         assert_eq!(
             chapters_from_json(Some(raw)),
             vec![
-                Chapter { start_ms: 1000, title: "One".into() },
-                Chapter { start_ms: 2000, title: "Two".into() },
+                Chapter {
+                    start_ms: 1000,
+                    title: "One".into()
+                },
+                Chapter {
+                    start_ms: 2000,
+                    title: "Two".into()
+                },
             ]
         );
         assert!(chapters_from_json(None).is_empty());
@@ -487,8 +507,18 @@ mod tests {
     #[test]
     fn registry_hands_out_unique_ids_and_removes() {
         let mut registry = StreamRegistry::default();
-        let a = registry.insert(StreamInstance::new("https://x/a.mp3".into(), Some(10), true, vec![]));
-        let b = registry.insert(StreamInstance::new("https://x/b.mp3".into(), None, false, vec![]));
+        let a = registry.insert(StreamInstance::new(
+            "https://x/a.mp3".into(),
+            Some(10),
+            true,
+            vec![],
+        ));
+        let b = registry.insert(StreamInstance::new(
+            "https://x/b.mp3".into(),
+            None,
+            false,
+            vec![],
+        ));
         assert_eq!(a, "s1");
         assert_eq!(b, "s2");
         assert_eq!(registry.len(), 2);

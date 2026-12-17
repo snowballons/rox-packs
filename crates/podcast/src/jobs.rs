@@ -32,12 +32,12 @@ static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 /// Why a download item failed.
 enum ItemFailure {
-    Retry(String),
+    Retry,
     Fatal(String),
     Cancelled,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct JobState {
     done: u64,
     total: u64,
@@ -47,21 +47,6 @@ struct JobState {
     message: Option<String>,
     reveal: Option<String>,
     flags: Option<Value>,
-}
-
-impl Default for JobState {
-    fn default() -> Self {
-        Self {
-            done: 0,
-            total: 0,
-            text: String::new(),
-            finished: false,
-            error: None,
-            message: None,
-            reveal: None,
-            flags: None,
-        }
-    }
 }
 
 impl JobState {
@@ -244,11 +229,7 @@ impl Jobs {
 
 /// Download folder for a show: the configured `download_dir` when set, else
 /// `data_dir/downloads/<show_key>`.
-pub fn item_directory(
-    data_dir: &Path,
-    download_dir: Option<&Path>,
-    show_key: &str,
-) -> PathBuf {
+pub fn item_directory(data_dir: &Path, download_dir: Option<&Path>, show_key: &str) -> PathBuf {
     match download_dir {
         Some(dir) => dir.to_path_buf(),
         None => data_dir.join("downloads").join(show_key),
@@ -349,10 +330,13 @@ fn write_file_item(
     item: &DownloadItem,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<PathBuf, ItemFailure> {
-    let dir = item_directory(&setup.data_dir, setup.download_dir.as_deref(), &item.show_key);
-    fs::create_dir_all(&dir).map_err(|error| {
-        ItemFailure::Fatal(format!("Cannot create download folder: {error}"))
-    })?;
+    let dir = item_directory(
+        &setup.data_dir,
+        setup.download_dir.as_deref(),
+        &item.show_key,
+    );
+    fs::create_dir_all(&dir)
+        .map_err(|error| ItemFailure::Fatal(format!("Cannot create download folder: {error}")))?;
     let target = dir.join(download_file_name(&item.key, &item.url));
     let nonce = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
     let temp_name = format!(
@@ -363,29 +347,33 @@ fn write_file_item(
     );
     let temp = dir.join(temp_name);
     let result = (|| -> Result<(), ItemFailure> {
-        let file = fs::File::create(&temp).map_err(|error| {
-            ItemFailure::Fatal(format!("Cannot create download file: {error}"))
-        })?;
+        let file = fs::File::create(&temp)
+            .map_err(|error| ItemFailure::Fatal(format!("Cannot create download file: {error}")))?;
         let mut writer = BufWriter::new(file);
         let mut progress = |_bytes: u64| {};
         setup
             .http
-            .get_to_writer(&item.url, DOWNLOAD_TIMEOUT, &mut writer, &mut progress, cancelled)
+            .get_to_writer(
+                &item.url,
+                DOWNLOAD_TIMEOUT,
+                &mut writer,
+                &mut progress,
+                cancelled,
+            )
             .map_err(|error| match error {
                 DownloadError::Cancelled => ItemFailure::Cancelled,
                 DownloadError::Io(error) => {
                     ItemFailure::Fatal(format!("Cannot write download: {error}"))
                 }
-                DownloadError::Http(error) => ItemFailure::Retry(error.0),
+                DownloadError::Http(_) => ItemFailure::Retry,
             })?;
         writer
             .flush()
             .map_err(|error| ItemFailure::Fatal(format!("Cannot write download: {error}")))?;
         drop(writer);
         if target.exists() {
-            fs::remove_file(&target).map_err(|error| {
-                ItemFailure::Fatal(format!("Cannot replace download: {error}"))
-            })?;
+            fs::remove_file(&target)
+                .map_err(|error| ItemFailure::Fatal(format!("Cannot replace download: {error}")))?;
         }
         fs::rename(&temp, &target)
             .map_err(|error| ItemFailure::Fatal(format!("Cannot save download: {error}")))?;
@@ -430,7 +418,7 @@ pub fn run_download(ctx: JobContext, setup: DownloadSetup) {
                 ok += 1;
                 flags.insert(item.key.clone(), json!(["downloaded"]));
             }
-            Err(ItemFailure::Retry(_)) => {
+            Err(ItemFailure::Retry) => {
                 failed += 1;
                 flags.insert(item.key.clone(), json!([]));
             }
@@ -493,12 +481,13 @@ pub fn run_refresh(ctx: JobContext, setup: RefreshSetup) {
             }
             Err(_) => failed += 1,
         }
-        ctx.progress((index + 1) as u64, format!("Refreshed {} of {}", index + 1, urls.len()));
+        ctx.progress(
+            (index + 1) as u64,
+            format!("Refreshed {} of {}", index + 1, urls.len()),
+        );
     }
     let total = urls.len();
-    let message = format!(
-        "Refreshed {total} podcasts: {changed} changed, {failed} failed"
-    );
+    let message = format!("Refreshed {total} podcasts: {changed} changed, {failed} failed");
     ctx.finish(message, None, None);
 }
 
@@ -552,14 +541,7 @@ pub fn subscribe_one(
         .unwrap_or_default();
     let link = store.show_link(&show_key).map_err(|e| e.to_string())?;
     store
-        .add_subscription(
-            feed_url,
-            &title,
-            &author,
-            &artwork,
-            &genre,
-            link.as_deref(),
-        )
+        .add_subscription(feed_url, &title, &author, &artwork, &genre, link.as_deref())
         .map_err(|e| e.to_string())?;
     Ok(show_id)
 }
@@ -598,7 +580,10 @@ pub fn run_import(ctx: JobContext, setup: ImportSetup) {
             }
             Err(_) => failed += 1,
         }
-        ctx.progress((index + 1) as u64, format!("Imported {} of {}", index + 1, setup.feeds.len()));
+        ctx.progress(
+            (index + 1) as u64,
+            format!("Imported {} of {}", index + 1, setup.feeds.len()),
+        );
     }
     let message = if failed == 0 {
         format!("Imported {ok} podcast(s)")
@@ -633,18 +618,16 @@ pub fn parse_opml(text: &str) -> Vec<ImportFeed> {
                         .unwrap_or_default();
                     match key.as_str() {
                         "xmlurl" => xml_url = Some(value),
-                        "title" | "text" => {
-                            if title.is_empty() {
-                                title = value;
-                            }
+                        "title" | "text" if title.is_empty() => {
+                            title = value;
                         }
                         _ => {}
                     }
                 }
-                if let Some(url) = xml_url.filter(|url| !url.is_empty()) {
-                    if seen.insert(url.clone()) {
-                        feeds.push(ImportFeed { url, title });
-                    }
+                if let Some(url) = xml_url.filter(|url| !url.is_empty())
+                    && seen.insert(url.clone())
+                {
+                    feeds.push(ImportFeed { url, title });
                 }
             }
             Ok(Event::Eof) | Err(_) => break,
@@ -660,10 +643,7 @@ pub fn build_opml(shows: &[(String, String)]) -> String {
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     out.push_str("<opml version=\"2.0\">\n");
     out.push_str("  <head>\n    <title>Podcasts</title>\n");
-    out.push_str(&format!(
-        "    <dateCreated>{}</dateCreated>\n",
-        now_unix()
-    ));
+    out.push_str(&format!("    <dateCreated>{}</dateCreated>\n", now_unix()));
     out.push_str("  </head>\n  <body>\n");
     for (title, feed_url) in shows {
         let title = xml_escape(title);
@@ -697,15 +677,16 @@ mod tests {
     fn download_names_are_safe_and_use_the_url_extension() {
         let name = download_file_name("ep:abc:def", "https://cdn.example/a.mp3?token=1");
         assert_eq!(name, "ep_abc_def.mp3");
-        assert_eq!(download_file_name("ep:a:b", "https://cdn.example/stream"), "ep_a_b");
+        assert_eq!(
+            download_file_name("ep:a:b", "https://cdn.example/stream"),
+            "ep_a_b"
+        );
     }
 
     #[test]
     fn containment_refuses_paths_outside_the_root() {
-        let root = std::env::temp_dir().join(format!(
-            "rox-podcast-root-test-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("rox-podcast-root-test-{}", std::process::id()));
         let inside = root.join("show").join("a.mp3");
         let outside = std::env::temp_dir().join("rox-podcast-outside-test.mp3");
         let _ = fs::create_dir_all(inside.parent().unwrap());
@@ -720,10 +701,8 @@ mod tests {
 
     #[test]
     fn stale_temps_are_removed_but_real_files_stay() {
-        let dir = std::env::temp_dir().join(format!(
-            "rox-podcast-temps-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("rox-podcast-temps-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join(".tmp-ep_a-1"), b"x").unwrap();
@@ -737,8 +716,14 @@ mod tests {
     #[test]
     fn opml_parses_outlines_and_round_trips() {
         let feeds = vec![
-            ("Show & One".to_string(), "https://example.com/a.xml?x=1&y=2".to_string()),
-            ("Show Two".to_string(), "https://example.com/b.xml".to_string()),
+            (
+                "Show & One".to_string(),
+                "https://example.com/a.xml?x=1&y=2".to_string(),
+            ),
+            (
+                "Show Two".to_string(),
+                "https://example.com/b.xml".to_string(),
+            ),
         ];
         let doc = build_opml(&feeds);
         let parsed = parse_opml(&doc);

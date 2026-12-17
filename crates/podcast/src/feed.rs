@@ -7,8 +7,8 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use quick_xml::events::Event;
 use quick_xml::Reader;
+use quick_xml::events::Event;
 
 use crate::keys;
 
@@ -133,9 +133,9 @@ fn decode_windows1252(bytes: &[u8]) -> String {
     const HIGH: [char; 32] = [
         '\u{20AC}', '\u{81}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}',
         '\u{2021}', '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{8D}',
-        '\u{017D}', '\u{8F}', '\u{90}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}',
-        '\u{2022}', '\u{2013}', '\u{2014}', '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}',
-        '\u{0153}', '\u{9D}', '\u{017E}', '\u{0178}',
+        '\u{017D}', '\u{8F}', '\u{90}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}',
+        '\u{2013}', '\u{2014}', '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}',
+        '\u{9D}', '\u{017E}', '\u{0178}',
     ];
     bytes
         .iter()
@@ -152,7 +152,9 @@ fn decode_windows1252(bytes: &[u8]) -> String {
 fn decode_with(label: &str, bytes: &[u8]) -> Option<String> {
     let label = label.trim().to_ascii_lowercase();
     match label.as_str() {
-        "utf-8" | "utf8" | "us-ascii" | "ascii" => std::str::from_utf8(bytes).ok().map(str::to_string),
+        "utf-8" | "utf8" | "us-ascii" | "ascii" => {
+            std::str::from_utf8(bytes).ok().map(str::to_string)
+        }
         "iso-8859-1" | "iso8859-1" | "latin1" | "latin-1" | "l1" => Some(decode_latin1(bytes)),
         "windows-1252" | "cp1252" | "win1252" => Some(decode_windows1252(bytes)),
         _ => None,
@@ -185,15 +187,7 @@ fn strip_xml_decl_encoding(text: &str) -> String {
         return text.to_string();
     };
     let remove_start = start + pos;
-    let remove_end = start
-        + pos
-        + 8
-        + eq_rel
-        + 1
-        + quote_rel
-        + 1
-        + close_rel
-        + 1;
+    let remove_end = start + pos + 8 + eq_rel + 1 + quote_rel + 1 + close_rel + 1;
     let mut out = String::with_capacity(text.len());
     out.push_str(&text[..remove_start]);
     out.push_str(&text[remove_end..]);
@@ -247,7 +241,11 @@ impl Node {
             .find(|c| c.local == local && c.ns.as_deref() == ns)
     }
 
-    fn children_named<'a>(&'a self, ns: Option<&'a str>, local: &'a str) -> impl Iterator<Item = &'a Node> {
+    fn children_named<'a>(
+        &'a self,
+        ns: Option<&'a str>,
+        local: &'a str,
+    ) -> impl Iterator<Item = &'a Node> {
         self.children
             .iter()
             .filter(move |c| c.local == local && c.ns.as_deref() == ns)
@@ -344,10 +342,7 @@ fn parse_tree(xml: &str) -> Result<Node> {
             .map_err(|err| FeedError::new(format!("Malformed XML feed: {err}")))?;
         match event {
             Event::Start(e) => {
-                let parent_scope = scope_stack
-                    .last()
-                    .cloned()
-                    .unwrap_or_default();
+                let parent_scope = scope_stack.last().cloned().unwrap_or_default();
                 let (scope, attrs) = read_attrs(&e, &parent_scope)?;
                 let (ns, local) = resolve_element(&scope, e.name().as_ref());
                 scope_stack.push(scope);
@@ -493,8 +488,7 @@ fn valid_parts(year: i64, month: u32, day: u32, hour: u32, minute: u32, second: 
         && hour < 24
         && minute < 60
         && second <= 60
-        && year >= 1
-        && year <= 9999
+        && (1..=9999).contains(&year)
 }
 
 fn parse_timezone(tz: &str) -> Option<i64> {
@@ -529,7 +523,10 @@ fn parse_timezone(tz: &str) -> Option<i64> {
         return None;
     }
     let (h, m) = if digits.len() == 4 {
-        (digits[..2].parse::<i64>().ok()?, digits[2..].parse::<i64>().ok()?)
+        (
+            digits[..2].parse::<i64>().ok()?,
+            digits[2..].parse::<i64>().ok()?,
+        )
     } else {
         (digits.parse::<i64>().ok()?, 0)
     };
@@ -641,10 +638,7 @@ pub fn parse_date(raw: &str) -> Option<i64> {
 
 pub fn format_date(seconds: i64) -> (String, u32) {
     let (year, month, day) = civil_from_seconds(seconds);
-    (
-        format!("{year:04}-{month:02}-{day:02}"),
-        year.max(0) as u32,
-    )
+    (format!("{year:04}-{month:02}-{day:02}"), year.max(0) as u32)
 }
 
 // ---------------------------------------------------------------------------
@@ -657,9 +651,11 @@ fn url_path_lower(url: &str) -> String {
 }
 
 fn has_audio_extension(path_lower: &str) -> bool {
-    [".mp3", ".m4a", ".m4b", ".mp4", ".aac", ".ogg", ".oga", ".opus", ".wav"]
-        .iter()
-        .any(|ext| path_lower.ends_with(ext))
+    [
+        ".mp3", ".m4a", ".m4b", ".mp4", ".aac", ".ogg", ".oga", ".opus", ".wav",
+    ]
+    .iter()
+    .any(|ext| path_lower.ends_with(ext))
 }
 
 /// Whether this enclosure is audio this plugin can hand to Rox.
@@ -670,10 +666,7 @@ pub fn is_playable_enclosure(enc_type: &str, url: &str) -> bool {
     }
     let enc_type = enc_type.trim().to_ascii_lowercase();
     let path = url_path_lower(url);
-    if enc_type.starts_with("video/")
-        || enc_type.contains("mpegurl")
-        || path.ends_with(".m3u8")
-    {
+    if enc_type.starts_with("video/") || enc_type.contains("mpegurl") || path.ends_with(".m3u8") {
         return false;
     }
     if enc_type.starts_with("audio/") {
@@ -695,7 +688,11 @@ pub fn codec_for(enc_type: &str, audio_url: &str) -> String {
     if enc_type.contains("mpeg") || path.ends_with(".mp3") {
         return "MP3".to_string();
     }
-    if enc_type.contains("mp4") || path.ends_with(".m4a") || path.ends_with(".mp4") || path.ends_with(".m4b") {
+    if enc_type.contains("mp4")
+        || path.ends_with(".m4a")
+        || path.ends_with(".mp4")
+        || path.ends_with(".m4b")
+    {
         return "AAC".to_string();
     }
     if enc_type.contains("aac") {
@@ -704,7 +701,11 @@ pub fn codec_for(enc_type: &str, audio_url: &str) -> String {
     if enc_type.contains("opus") || path.ends_with(".opus") {
         return "Opus".to_string();
     }
-    if enc_type.contains("ogg") || enc_type.contains("vorbis") || path.ends_with(".ogg") || path.ends_with(".oga") {
+    if enc_type.contains("ogg")
+        || enc_type.contains("vorbis")
+        || path.ends_with(".ogg")
+        || path.ends_with(".oga")
+    {
         return "Vorbis".to_string();
     }
     if enc_type.contains("wav") || path.ends_with(".wav") {
@@ -835,7 +836,10 @@ fn parse_episode(item: &Node, show_key: &str, feed_index: usize) -> Option<RawEp
         .map(|n| n.text.clone())
         .filter(|t| !t.trim().is_empty())
         .or_else(|| item.find(None, "description").map(|n| n.text.clone()))
-        .or_else(|| item.find(Some(ITUNES_NS), "summary").map(|n| n.text.clone()))
+        .or_else(|| {
+            item.find(Some(ITUNES_NS), "summary")
+                .map(|n| n.text.clone())
+        })
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty());
 
@@ -1155,8 +1159,14 @@ mod tests {
         assert_eq!(
             ep.chapters,
             vec![
-                Chapter { start_ms: 30_000, title: "Intro".to_string() },
-                Chapter { start_ms: 120_000, title: "Second".to_string() },
+                Chapter {
+                    start_ms: 30_000,
+                    title: "Intro".to_string()
+                },
+                Chapter {
+                    start_ms: 120_000,
+                    title: "Second".to_string()
+                },
             ]
         );
         assert!(ep.summary.as_deref().unwrap().contains("Show notes"));
@@ -1232,10 +1242,7 @@ mod tests {
             parse_rfc822("Tue, 15 Jan 2026 10:00:00 +0000"),
             Some(1_768_471_200)
         );
-        assert_eq!(
-            parse_rfc822("15 Jan 2026 05:00 EST"),
-            Some(1_768_471_200)
-        );
+        assert_eq!(parse_rfc822("15 Jan 2026 05:00 EST"), Some(1_768_471_200));
         assert_eq!(
             parse_iso8601("2026-01-15T12:00:00+02:00"),
             Some(1_768_471_200)
@@ -1263,8 +1270,14 @@ mod tests {
     #[test]
     fn enclosure_rules() {
         assert!(is_playable_enclosure("audio/mpeg", "https://x/e"));
-        assert!(is_playable_enclosure("application/octet-stream", "https://x/e.mp3?t=1"));
-        assert!(!is_playable_enclosure("application/octet-stream", "https://x/e.bin"));
+        assert!(is_playable_enclosure(
+            "application/octet-stream",
+            "https://x/e.mp3?t=1"
+        ));
+        assert!(!is_playable_enclosure(
+            "application/octet-stream",
+            "https://x/e.bin"
+        ));
         assert!(is_playable_enclosure("", "https://x/stream"));
         assert!(!is_playable_enclosure("video/mp4", "https://x/e.mp3"));
         assert!(!is_playable_enclosure("audio/mpeg", "https://x/e.m3u8"));
@@ -1286,7 +1299,8 @@ mod tests {
         assert!(!decoded.contains("encoding"));
 
         // UTF-8 bytes win over a wrong HTTP charset.
-        let utf8 = "<?xml version=\"1.0\"?><rss><channel><title>漢字</title></channel></rss>".as_bytes();
+        let utf8 =
+            "<?xml version=\"1.0\"?><rss><channel><title>漢字</title></channel></rss>".as_bytes();
         let decoded = decode_feed_body(utf8, Some("windows-1252")).unwrap();
         assert!(decoded.contains("漢字"));
 
@@ -1309,7 +1323,12 @@ mod tests {
                 state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
                 bytes.push((state >> 33) as u8);
             }
-            let _ = parse_feed_bytes(&bytes, Some("windows-1252"), FEED_URL, &ParseOptions::default());
+            let _ = parse_feed_bytes(
+                &bytes,
+                Some("windows-1252"),
+                FEED_URL,
+                &ParseOptions::default(),
+            );
         }
     }
 }

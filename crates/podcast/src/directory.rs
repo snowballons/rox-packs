@@ -196,7 +196,8 @@ pub fn apple_top_charts(
         ids.join(",")
     );
     let lookup = fetch_json(http, &lookup_url, timeout)?;
-    let mut by_id: std::collections::HashMap<String, DirectoryShow> = std::collections::HashMap::new();
+    let mut by_id: std::collections::HashMap<String, DirectoryShow> =
+        std::collections::HashMap::new();
     if let Some(items) = lookup.get("results").and_then(Value::as_array) {
         for item in items {
             let Some(show) = DirectoryShow::from_item(item) else {
@@ -496,7 +497,10 @@ mod tests {
             Some("123456789".to_string())
         );
         assert_eq!(apple_show_id("https://example.com/id123"), None);
-        assert_eq!(apple_show_id("https://podcasts.apple.com/us/podcast/name"), None);
+        assert_eq!(
+            apple_show_id("https://podcasts.apple.com/us/podcast/name"),
+            None
+        );
     }
 
     #[test]
@@ -554,7 +558,10 @@ mod tests {
         });
         let show = DirectoryShow::from_item(&item).unwrap();
         assert_eq!(show.feed_url, "https://example.com/feed.xml");
-        assert_eq!(show.link.as_deref(), Some("https://podcasts.apple.com/us/podcast/id1"));
+        assert_eq!(
+            show.link.as_deref(),
+            Some("https://podcasts.apple.com/us/podcast/id1")
+        );
         assert_eq!(show.episode_count, Some(12));
         assert!(DirectoryShow::from_item(&json!({"collectionName": "No feed"})).is_none());
     }

@@ -29,8 +29,7 @@ pub struct Request {
 
 /// Standard base64 with padding, for `source.read` answers.
 pub fn base64_encode(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let b0 = chunk[0] as u32;
@@ -174,6 +173,7 @@ impl Features {
 // feature that reads them.
 
 /// The node body without the `{"node": ...}` entry wrapper.
+#[allow(clippy::too_many_arguments)]
 pub fn node_body(
     features: &Features,
     id: &str,
@@ -203,7 +203,10 @@ pub fn node_body(
     if features.has("flags")
         && let Some(flags) = flags
     {
-        let list: Vec<Value> = flags.iter().map(|f| Value::String((*f).to_string())).collect();
+        let list: Vec<Value> = flags
+            .iter()
+            .map(|f| Value::String((*f).to_string()))
+            .collect();
         body.insert("flags".to_string(), Value::Array(list));
     }
     if home && features.has("home") {
@@ -213,6 +216,7 @@ pub fn node_body(
 }
 
 /// A `{"node": {...}}` entry.
+#[allow(clippy::too_many_arguments)]
 pub fn node_entry(
     features: &Features,
     id: &str,
@@ -231,12 +235,7 @@ pub fn node_entry(
 
 /// Entries under a section heading. Without `sections` the entries stay flat.
 /// Without `tiles` the heading has no layout.
-pub fn section(
-    features: &Features,
-    title: &str,
-    entries: Vec<Value>,
-    tiles: bool,
-) -> Vec<Value> {
+pub fn section(features: &Features, title: &str, entries: Vec<Value>, tiles: bool) -> Vec<Value> {
     if entries.is_empty() || !features.has("sections") {
         return entries;
     }
@@ -419,8 +418,7 @@ mod tests {
 
     #[test]
     fn parse_request_tolerates_missing_params() {
-        let request: Request =
-            serde_json::from_value(json!({"id": 1, "method": "hello"})).unwrap();
+        let request: Request = serde_json::from_value(json!({"id": 1, "method": "hello"})).unwrap();
         assert_eq!(request.id, 1);
         assert_eq!(request.method, "hello");
         assert!(request.params.is_null());
