@@ -1,0 +1,156 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  preflight:
+    name: Check version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check Cargo, manifest, and tag versions
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo_version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/podcast/Cargo.toml | head -n 1)
+          manifest_version=$(python3 -c "import json; print(json.load(open('plugins/podcast/plugin.json'))['version'])")
+          if [ "$cargo_version" != "$manifest_version" ]; then
+            echo "Cargo.toml version $cargo_version does not match plugin.json version $manifest_version" >&2
+            exit 1
+          fi
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            tag_version="${GITHUB_REF_NAME#v}"
+            if [ "$tag_version" != "$cargo_version" ]; then
+              echo "Tag $GITHUB_REF_NAME does not match version $cargo_version" >&2
+              exit 1
+            fi
+          fi
+          echo "version=$cargo_version" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.asset }}
+    needs: preflight
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+            tool: cross
+            bin: podcast
+            dest: bin/podcast
+            asset: podcast-linux-x86_64
+            archive: tar.gz
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04
+            tool: cross
+            bin: podcast
+            dest: bin/podcast-linux-aarch64
+            asset: podcast-linux-aarch64
+            archive: tar.gz
+          - target: x86_64-pc-windows-msvc
+            os: windows-2025
+            tool: cargo
+            bin: podcast.exe
+            dest: bin/podcast.exe
+            asset: podcast-windows-x86_64
+            archive: zip
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+            tool: cargo
+            bin: podcast
+            dest: bin/podcast-macos-x86_64
+            asset: podcast-macos-x86_64
+            archive: tar.gz
+          - target: aarch64-apple-darwin
+            os: macos-15
+            tool: cargo
+            bin: podcast
+            dest: bin/podcast-macos-aarch64
+            asset: podcast-macos-aarch64
+            archive: tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Install cross
+        if: matrix.tool == 'cross'
+        uses: taiki-e/install-action@cross
+
+      - name: Build with cross
+        if: matrix.tool == 'cross'
+        run: cross build --release --locked --target ${{ matrix.target }} -p podcast
+
+      - name: Build with cargo
+        if: matrix.tool == 'cargo'
+        run: cargo build --release --locked --target ${{ matrix.target }} -p podcast
+
+      - name: Package plugin folder
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/podcast/bin
+          cp plugins/podcast/plugin.json plugins/podcast/README.md plugins/podcast/icon.svg dist/podcast/
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/podcast/${{ matrix.dest }}"
+          chmod +x "dist/podcast/${{ matrix.dest }}"
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            powershell -NoProfile -Command "Compress-Archive -Path 'dist/podcast' -DestinationPath '${{ matrix.asset }}.zip' -Force"
+            ls -l "${{ matrix.asset }}.zip"
+          else
+            tar -czf "${{ matrix.asset }}.tar.gz" -C dist podcast
+            ls -l "${{ matrix.asset }}.tar.gz"
+            tar -tzf "${{ matrix.asset }}.tar.gz"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}.${{ matrix.archive }}
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [preflight, build]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release
+          pattern: podcast-*
+          merge-multiple: true
+
+      - name: List release files
+        run: ls -l release
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: Podcast plugin ${{ needs.preflight.outputs.version }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            release/*.tar.gz
+            release/*.zip
