@@ -13,9 +13,9 @@
     }
   },
   "meta": {
-    "author": "community",
+    "author": "snowballons",
     "description": "Discover, subscribe to, sync, and stream podcasts via Apple Directory and publisher RSS feeds.",
-    "website": "https://github.com/zealsprince/rox",
+    "website": "https://rox.music/",
     "license": "AGPL-3.0-only"
   },
   "capabilities": {
