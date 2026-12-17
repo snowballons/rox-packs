@@ -24,6 +24,7 @@
       "icon": "icon.svg",
       "scrobble": false,
       "links": true,
+      "lyrics": true,
       "actions": [
         {
           "id": "subscribe",

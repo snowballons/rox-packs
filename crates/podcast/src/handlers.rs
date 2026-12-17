@@ -1041,6 +1041,7 @@ fn open(state: &State, params: &Value) -> Result<Value, RpcFailure> {
 
 const CHAPTERS_TIMEOUT: Duration = Duration::from_secs(4);
 const CHAPTERS_MAX_BYTES: usize = 2 * 1024 * 1024;
+const MAX_LYRICS: usize = 256 * 1024;
 
 /// Fetch and parse a Podcasting 2.0 chapter JSON URL. `None` on any failure.
 fn fetch_podcast_chapters(http: &HttpClient, url: &str) -> Option<Vec<feed::Chapter>> {
@@ -1541,6 +1542,162 @@ fn link(state: &State, params: &Value) -> Result<Value, RpcFailure> {
 }
 
 // ---------------------------------------------------------------------------
+// Lyrics
+
+fn decode_entity(entity: &str) -> Option<String> {
+    match entity {
+        "amp" => Some("&".to_string()),
+        "lt" => Some("<".to_string()),
+        "gt" => Some(">".to_string()),
+        "quot" => Some("\"".to_string()),
+        "apos" => Some("'".to_string()),
+        "nbsp" => Some(" ".to_string()),
+        other => {
+            let number = other.strip_prefix("#x").or_else(|| other.strip_prefix("#X"))?;
+            let code = u32::from_str_radix(number, 16).ok()?;
+            char::from_u32(code).map(|c| c.to_string())
+        }
+    }
+}
+
+fn decode_numeric_entity(entity: &str) -> Option<String> {
+    let number = entity.strip_prefix('#')?;
+    let code = if let Some(hex) = number.strip_prefix('x').or_else(|| number.strip_prefix('X')) {
+        u32::from_str_radix(hex, 16).ok()?
+    } else {
+        number.parse::<u32>().ok()?
+    };
+    char::from_u32(code).map(|c| c.to_string())
+}
+
+/// Turn show-note HTML into plain text: block ends become blank lines,
+/// `<br>` becomes a line break, tags are dropped, and common entities are
+/// decoded.
+fn html_to_plain(html: &str) -> String {
+    let mut out = String::new();
+    let mut rest = html;
+    while let Some(pos) = rest.find(['<', '&']) {
+        out.push_str(&rest[..pos]);
+        if rest[pos..].starts_with('<') {
+            let Some(end) = rest[pos..].find('>') else {
+                rest = "";
+                break;
+            };
+            let tag = rest[pos + 1..pos + end]
+                .trim()
+                .trim_start_matches('/')
+                .trim();
+            let name: String = tag
+                .chars()
+                .take_while(|c| !c.is_whitespace() && *c != '/')
+                .collect::<String>()
+                .to_ascii_lowercase();
+            if name == "br" {
+                out.push('\n');
+            } else if matches!(
+                name.as_str(),
+                "p" | "div"
+                    | "li"
+                    | "h1"
+                    | "h2"
+                    | "h3"
+                    | "h4"
+                    | "h5"
+                    | "h6"
+                    | "blockquote"
+                    | "section"
+                    | "article"
+                    | "tr"
+            ) {
+                out.push_str("\n\n");
+            }
+            rest = &rest[pos + end + 1..];
+        } else {
+            let Some(end) = rest[pos..].find(';').filter(|end| *end <= 12) else {
+                out.push('&');
+                rest = &rest[pos + 1..];
+                continue;
+            };
+            let entity = &rest[pos + 1..pos + end];
+            if let Some(text) = decode_entity(entity).or_else(|| decode_numeric_entity(entity)) {
+                out.push_str(&text);
+                rest = &rest[pos + end + 1..];
+            } else {
+                out.push('&');
+                rest = &rest[pos + 1..];
+            }
+        }
+    }
+    out.push_str(rest);
+
+    let normalized = out.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines: Vec<String> = normalized
+        .split('\n')
+        .map(|line| line.trim_end_matches([' ', '\t']).to_string())
+        .collect();
+    while lines.first().is_some_and(|line| line.trim().is_empty()) {
+        lines.remove(0);
+    }
+    while lines.last().is_some_and(|line| line.trim().is_empty()) {
+        lines.pop();
+    }
+    let mut text = String::new();
+    let mut blank_run = 0usize;
+    let mut first = true;
+    for line in lines {
+        if line.trim().is_empty() {
+            blank_run += 1;
+            continue;
+        }
+        if !first {
+            text.push_str(if blank_run > 0 { "\n\n" } else { "\n" });
+        }
+        blank_run = 0;
+        first = false;
+        text.push_str(line.trim_start_matches([' ', '\t']));
+    }
+    text
+}
+
+/// Plain show notes, truncated to the 256 KiB lyrics cap. `None` when blank.
+fn lyrics_text(summary: &str) -> Option<String> {
+    let plain = html_to_plain(summary);
+    if plain.trim().is_empty() {
+        return None;
+    }
+    if plain.len() <= MAX_LYRICS {
+        return Some(plain);
+    }
+    let mut end = MAX_LYRICS;
+    while !plain.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(plain[..end].to_string())
+}
+
+fn lyrics(state: &State, params: &Value) -> Result<Value, RpcFailure> {
+    let key = params
+        .get("key")
+        .and_then(Value::as_str)
+        .filter(|key| !key.is_empty())
+        .ok_or_else(|| RpcFailure::invalid_params("lyrics needs a key"))?;
+    if !key.starts_with(keys::EPISODE_PREFIX) {
+        return Ok(Value::Null);
+    }
+    let Some(row) = state.store.episode_by_key(key).map_err(storage)? else {
+        return Ok(Value::Null);
+    };
+    let Some(text) = row
+        .summary
+        .as_deref()
+        .and_then(lyrics_text)
+    else {
+        return Ok(Value::Null);
+    };
+    Ok(json!({ "text": text, "synced": false }))
+}
+
+// ---------------------------------------------------------------------------
 // Actions and flags
 
 fn action_items(params: &Value) -> Vec<String> {
@@ -1700,6 +1857,7 @@ pub fn dispatch(runtime: &Mutex<Runtime>, method: &str, params: &Value) -> Resul
         "source.close" => close(&snapshot(runtime)?, params),
         "source.cover" => cover(&snapshot(runtime)?, params),
         "source.link" => link(&snapshot(runtime)?, params),
+        "source.lyrics" => lyrics(&snapshot(runtime)?, params),
         "source.action" => action(&snapshot(runtime)?, params),
         "source.flags" => flags(&snapshot(runtime)?, params),
         _ => Err(RpcFailure::method_not_found(method)),
@@ -3235,5 +3393,67 @@ mod tests {
         )
         .unwrap();
         assert_eq!(dropped["entries"], json!([]));
+    }
+
+    #[test]
+    fn html_to_plain_keeps_paragraphs_and_decodes_entities() {
+        assert_eq!(
+            html_to_plain("<p>Hello <b>world</b></p><p>Second &amp; last</p>"),
+            "Hello world\n\nSecond & last"
+        );
+        assert_eq!(
+            html_to_plain("Line one<br>Line two&#39;s &#x41; &lt;3"),
+            "Line one\nLine two's A <3"
+        );
+        assert_eq!(html_to_plain("  \n<p> </p>\n "), "");
+        let long = "a".repeat(MAX_LYRICS + 100);
+        assert_eq!(lyrics_text(&long).unwrap().len(), MAX_LYRICS);
+    }
+
+    #[test]
+    fn lyrics_returns_plain_show_notes_and_null_when_missing() {
+        let dir = TempDir::new();
+        let xml = r#"<?xml version="1.0"?><rss version="2.0"
+            xmlns:content="http://purl.org/rss/1.0/modules/content/">
+            <channel><title>Notes Show</title>
+            <item><title>Ep 1</title><guid>ep-1</guid>
+            <content:encoded><![CDATA[<p>Hello <b>world</b></p><p>Second &amp; last</p>]]></content:encoded>
+            <enclosure url="https://cdn.example/1.mp3" type="audio/mpeg"/>
+            </item>
+            <item><title>Ep 2</title><guid>ep-2</guid>
+            <enclosure url="https://cdn.example/2.mp3" type="audio/mpeg"/>
+            </item></channel></rss>"#;
+        let server = TestServer::start(move |_| response("200 OK", &[], xml));
+        let feed_url = server.url("/feed.xml");
+        let runtime = ready(&dir.0, json!([]), json!({}));
+        dispatch(&runtime, "source.search", &json!({"query": feed_url})).unwrap();
+
+        let key = keys::episode_key(&feed_url, "ep-1");
+        let result = dispatch(&runtime, "source.lyrics", &json!({"key": key})).unwrap();
+        assert_eq!(
+            result,
+            json!({"text": "Hello world\n\nSecond & last", "synced": false})
+        );
+
+        // No show notes: null, not a blank string.
+        let empty = dispatch(
+            &runtime,
+            "source.lyrics",
+            &json!({"key": keys::episode_key(&feed_url, "ep-2")}),
+        )
+        .unwrap();
+        assert_eq!(empty, Value::Null);
+
+        // A show key has no lyrics.
+        let show = dispatch(
+            &runtime,
+            "source.lyrics",
+            &json!({"key": keys::show_id(&feed_url)}),
+        )
+        .unwrap();
+        assert_eq!(show, Value::Null);
+
+        let failed = dispatch(&runtime, "source.lyrics", &json!({})).unwrap_err();
+        assert_eq!(failed.code, wire::INVALID_PARAMS);
     }
 }
