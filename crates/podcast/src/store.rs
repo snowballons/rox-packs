@@ -15,7 +15,10 @@ use sha2::{Digest, Sha256};
 use crate::feed::ParsedFeed;
 
 pub const DB_FILE: &str = "podcasts.db";
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
+/// Episode rows of shows that are neither subscribed nor synced this long
+/// are pruned from the local index.
+pub const PRUNE_AFTER_SECS: i64 = 90 * 24 * 60 * 60;
 
 /// Folded text for case-insensitive search.
 pub fn fold_text(text: &str) -> String {
@@ -190,7 +193,7 @@ impl Store {
              ON CONFLICT(feed_url) DO UPDATE SET
                  title = excluded.title,
                  author = excluded.author,
-                 artwork = excluded.artwork,
+                 artwork = CASE WHEN excluded.artwork <> '' THEN excluded.artwork ELSE shows.artwork END,
                  genre = excluded.genre,
                  episode_count = excluded.episode_count,
                  cached_at = excluded.cached_at,
@@ -216,7 +219,7 @@ impl Store {
             "UPDATE subscriptions SET
                  title = ?1,
                  author = ?2,
-                 artwork = ?3,
+                 artwork = CASE WHEN ?3 <> '' THEN ?3 ELSE artwork END,
                  genre = ?4,
                  current_url = COALESCE(?5, current_url),
                  podcast_guid = COALESCE(?6, podcast_guid),
@@ -248,9 +251,10 @@ impl Store {
                      published_at, year, season, episode_no, duration_ms, codec,
                      bitrate_kbps, enclosure_url, length, page_url, art_url, chapters,
                      summary, sort_order, updated_at, title_folded, artist_folded,
-                     album_folded, chapters_url)
+                     album_folded, chapters_url, transcript_url)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                         ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)
+                         ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27,
+                         ?28)
                  ON CONFLICT(key) DO UPDATE SET
                      show_key = excluded.show_key,
                      guid = excluded.guid,
@@ -278,6 +282,13 @@ impl Store {
                          ELSE '[]'
                      END,
                      chapters_url = excluded.chapters_url,
+                     transcript = CASE
+                         WHEN episodes.transcript_url IS NOT NULL
+                              AND episodes.transcript_url = excluded.transcript_url
+                             THEN episodes.transcript
+                         ELSE NULL
+                     END,
+                     transcript_url = excluded.transcript_url,
                      summary = excluded.summary,
                      sort_order = excluded.sort_order,
                      updated_at = excluded.updated_at,
@@ -321,7 +332,8 @@ impl Store {
                     fold_text(&ep.title),
                     fold_text(artist),
                     fold_text(&feed.title),
-                    ep.chapters_url
+                    ep.chapters_url,
+                    ep.transcript_url
                 ])?;
             }
         }
@@ -343,8 +355,43 @@ impl Store {
             }
         }
 
+        // Prune old rows of shows that are neither subscribed nor touched.
+        let cutoff = now - PRUNE_AFTER_SECS;
+        tx.execute(
+            "DELETE FROM episodes
+             WHERE COALESCE(downloaded_path, '') = ''
+               AND show_key NOT IN (
+                   SELECT show_key FROM subscriptions WHERE show_key IS NOT NULL
+               )
+               AND COALESCE(
+                   (SELECT cached_at FROM shows WHERE shows.show_key = episodes.show_key),
+                   0
+               ) < ?1",
+            [cutoff],
+        )?;
+
         tx.commit()?;
         Ok(())
+    }
+
+    /// Drop episode rows of shows that are neither subscribed nor synced for
+    /// `PRUNE_AFTER_SECS`. Downloaded rows always stay. Returns rows removed.
+    pub fn prune_stale_episodes(&self) -> Result<usize> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let cutoff = now_unix() - PRUNE_AFTER_SECS;
+        let removed = conn.execute(
+            "DELETE FROM episodes
+             WHERE COALESCE(downloaded_path, '') = ''
+               AND show_key NOT IN (
+                   SELECT show_key FROM subscriptions WHERE show_key IS NOT NULL
+               )
+               AND COALESCE(
+                   (SELECT cached_at FROM shows WHERE shows.show_key = episodes.show_key),
+                   0
+               ) < ?1",
+            [cutoff],
+        )?;
+        Ok(removed)
     }
 
     /// Store show metadata from the directory without touching episodes.
@@ -656,7 +703,7 @@ impl Store {
             "SELECT key, title, artist, album, genre, published, year, season,
                     episode_no, duration_ms, codec, bitrate_kbps, enclosure_url,
                     length, page_url, art_url, chapters, summary, downloaded_path,
-                    show_key, guid, chapters_url
+                    show_key, guid, chapters_url, transcript_url, transcript
              FROM episodes WHERE show_key = ?1
              ORDER BY COALESCE(sort_order, 0) ASC, key ASC",
         )?;
@@ -684,7 +731,7 @@ impl Store {
             "SELECT key, title, artist, album, genre, published, year, season,
                     episode_no, duration_ms, codec, bitrate_kbps, enclosure_url,
                     length, page_url, art_url, chapters, summary, downloaded_path,
-                    show_key, guid, chapters_url
+                    show_key, guid, chapters_url, transcript_url, transcript
              FROM episodes WHERE ",
         );
         for index in 0..terms.len() {
@@ -724,7 +771,7 @@ impl Store {
             "SELECT key, title, artist, album, genre, published, year, season,
                     episode_no, duration_ms, codec, bitrate_kbps, enclosure_url,
                     length, page_url, art_url, chapters, summary, downloaded_path,
-                    show_key, guid, chapters_url
+                    show_key, guid, chapters_url, transcript_url, transcript
              FROM episodes
              WHERE downloaded_path IS NOT NULL AND downloaded_path <> ''
              ORDER BY published_at IS NULL, published_at DESC,
@@ -746,7 +793,7 @@ impl Store {
                             "SELECT key, title, artist, album, genre, published, year, season,
                     episode_no, duration_ms, codec, bitrate_kbps, enclosure_url,
                     length, page_url, art_url, chapters, summary, downloaded_path,
-                    show_key, guid, chapters_url
+                    show_key, guid, chapters_url, transcript_url, transcript
                  FROM episodes WHERE key = ?1",
                 [key],
                 map_episode_row,
@@ -761,6 +808,16 @@ impl Store {
         conn.execute(
             "UPDATE episodes SET length = ?1 WHERE key = ?2",
             rusqlite::params![length, key],
+        )?;
+        Ok(())
+    }
+
+    /// Store the plain transcript fetched from `podcast:transcript`.
+    pub fn set_episode_transcript(&self, key: &str, transcript: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "UPDATE episodes SET transcript = ?1 WHERE key = ?2",
+            rusqlite::params![transcript, key],
         )?;
         Ok(())
     }
@@ -839,6 +896,8 @@ fn map_episode_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EpisodeRow> {
         show_key: row.get(19)?,
         guid: row.get(20)?,
         chapters_url: row.get(21)?,
+        transcript_url: row.get(22)?,
+        transcript: row.get(23)?,
     })
 }
 
@@ -875,6 +934,8 @@ pub struct EpisodeRow {
     pub show_key: String,
     pub guid: Option<String>,
     pub chapters_url: Option<String>,
+    pub transcript_url: Option<String>,
+    pub transcript: Option<String>,
 }
 
 fn column_names(conn: &Connection, table: &str) -> Result<Vec<String>> {
@@ -971,7 +1032,9 @@ fn migrate(conn: &mut Connection) -> Result<()> {
             title_folded TEXT,
             artist_folded TEXT,
             album_folded TEXT,
-            chapters_url TEXT
+            chapters_url TEXT,
+            transcript_url TEXT,
+            transcript TEXT
         );
         CREATE TABLE IF NOT EXISTS charts (
             country TEXT PRIMARY KEY,
@@ -986,7 +1049,14 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_episodes_title ON episodes(title);",
     )?;
 
-    for column in ["title_folded", "artist_folded", "album_folded", "chapters_url"] {
+    for column in [
+        "title_folded",
+        "artist_folded",
+        "album_folded",
+        "chapters_url",
+        "transcript_url",
+        "transcript",
+    ] {
         add_column_if_missing(&tx, "episodes", column, "TEXT")?;
     }
 
@@ -1224,5 +1294,81 @@ mod tests {
     fn text_to_body_falls_back_to_utf8() {
         assert_eq!(text_to_body("Café"), "Café".chars().map(|c| c as u8).collect::<Vec<_>>());
         assert_eq!(text_to_body("漢"), "漢".as_bytes());
+    }
+
+    #[test]
+    fn save_feed_keeps_directory_artwork_when_the_feed_has_none() {
+        let dir = TempDir::new();
+        let store = Store::open(dir.path()).unwrap();
+        let feed_url = "https://example.com/no-art.xml";
+        store
+            .cache_show(
+                feed_url,
+                "Test Show",
+                "Ann Host",
+                "https://art.example/cover.jpg",
+                "News",
+                Some("https://example.com/show"),
+                None,
+            )
+            .unwrap();
+        let xml = r#"<?xml version="1.0"?><rss version="2.0"><channel><title>Test Show</title><item><title>Ep</title><guid>g1</guid><enclosure url="https://cdn.example/1.mp3" type="audio/mpeg"/></item></channel></rss>"#;
+        let options = crate::feed::ParseOptions {
+            max_episodes: 300,
+            include_trailers: false,
+        };
+        let parsed = crate::feed::parse_feed_bytes(xml.as_bytes(), None, feed_url, &options)
+            .unwrap();
+        assert!(parsed.artwork.is_empty());
+        store.save_feed(feed_url, &parsed, None).unwrap();
+        let show = store.show_by_key(&show_key(feed_url)).unwrap().unwrap();
+        assert_eq!(show.artwork, "https://art.example/cover.jpg");
+    }
+
+    #[test]
+    fn prune_drops_old_episodes_of_unsubscribed_shows_but_keeps_downloads() {
+        let dir = TempDir::new();
+        let store = Store::open(dir.path()).unwrap();
+        let now = now_unix();
+        let old = now - PRUNE_AFTER_SECS - 100;
+        let sub_url = "https://example.com/sub.xml";
+        let recent_url = "https://example.com/recent.xml";
+        let stale_url = "https://example.com/stale.xml";
+        let downloaded_url = "https://example.com/downloaded.xml";
+
+        store
+            .add_subscription(sub_url, "Sub", "Ann", "", "", None)
+            .unwrap();
+        for url in [recent_url, stale_url, downloaded_url] {
+            store
+                .cache_show(url, "Show", "Ann", "", "", None, None)
+                .unwrap();
+        }
+        let conn = store.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE shows SET cached_at = ?1 WHERE feed_url IN (?2, ?3, ?4)",
+            rusqlite::params![old, sub_url, stale_url, downloaded_url],
+        )
+        .unwrap();
+        for (key, url, path) in [
+            ("ep:sub", sub_url, None),
+            ("ep:recent", recent_url, None),
+            ("ep:stale", stale_url, None),
+            ("ep:downloaded", downloaded_url, Some("/tmp/file.mp3")),
+        ] {
+            conn.execute(
+                "INSERT INTO episodes (key, show_key, title, downloaded_path) VALUES (?1, ?2, 'Ep', ?3)",
+                rusqlite::params![key, show_key(url), path],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let removed = store.prune_stale_episodes().unwrap();
+        assert_eq!(removed, 1);
+        assert!(store.episode_by_key("ep:sub").unwrap().is_some());
+        assert!(store.episode_by_key("ep:recent").unwrap().is_some());
+        assert!(store.episode_by_key("ep:stale").unwrap().is_none());
+        assert!(store.episode_by_key("ep:downloaded").unwrap().is_some());
     }
 }

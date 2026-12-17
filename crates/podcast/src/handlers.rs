@@ -285,6 +285,7 @@ fn hello(runtime: &mut Runtime, params: &Value) -> Result<Value, RpcFailure> {
     let data_dir = PathBuf::from(data_dir);
     let store = Store::open(&data_dir)
         .map_err(|e| RpcFailure::failure(format!("Cannot open database: {e}")))?;
+    let _ = store.prune_stale_episodes();
     let parsed_config = parse_config(&config, &locale);
     let download_dir = resolve_download_dir(parsed_config.download_dir.as_deref(), &data_dir);
     jobs::clean_stale_temps(&jobs::download_root(&data_dir, download_dir.as_deref()));
@@ -1119,6 +1120,7 @@ fn open(state: &State, params: &Value) -> Result<Value, RpcFailure> {
                                 error.0
                             ))
                         })?;
+                    let old_length = row.length.filter(|len| *len > 0).map(|len| len as u64);
                     row = state
                         .store
                         .episode_by_key(key)
@@ -1135,7 +1137,21 @@ fn open(state: &State, params: &Value) -> Result<Value, RpcFailure> {
                         }
                     };
                     match stream::probe(&state.http, &url) {
-                        stream::ProbeOutcome::Ready(probe) => Ok(probe),
+                        stream::ProbeOutcome::Ready(probe) => {
+                            let stored = row.length.filter(|len| *len > 0).map(|len| len as u64);
+                            let new_length = stored.or(probe.length);
+                            if let (Some(old), Some(new)) = (old_length, new_length)
+                                && old != new
+                            {
+                                if stored.is_none() {
+                                    let _ = state.store.set_episode_length(key, new as i64);
+                                }
+                                return Err(RpcFailure::failure(format!(
+                                    "Episode audio changed length ({old} -> {new} bytes); open again to play the new file"
+                                )));
+                            }
+                            Ok(probe)
+                        }
                         stream::ProbeOutcome::Retry(message)
                         | stream::ProbeOutcome::Fatal(message) => Err(RpcFailure::failure(format!(
                             "Audio URL failed after feed refresh: {message}"
@@ -1532,50 +1548,65 @@ fn search(state: &State, params: &Value) -> Result<Value, RpcFailure> {
     let criteria = SearchCriteria::parse(params);
     let terms: Vec<String> = query.split_whitespace().map(str::to_string).collect();
 
+    // Run the local index query and the Apple directory call together.
+    let want_local = view != "shows";
+    let want_directory = view != "episodes" && criteria.title.is_empty();
+    let (local_result, directory_result) = std::thread::scope(|scope| {
+        let directory_handle = want_directory.then(|| {
+            let http = state.http.clone();
+            let itunes = state.directory.itunes.clone();
+            let query = query.to_string();
+            scope.spawn(move || directory::apple_search(&http, &itunes, &query, None, SEARCH_TIMEOUT))
+        });
+        let local_result = if want_local {
+            state
+                .store
+                .search_episodes(&terms, LOCAL_SEARCH_LIMIT)
+                .map_err(storage)
+        } else {
+            Ok(Vec::new())
+        };
+        let directory_result = directory_handle.map(|handle| {
+            handle
+                .join()
+                .unwrap_or_else(|_| Err("request failed".to_string()))
+        });
+        (local_result, directory_result)
+    });
+    let rows = local_result?;
+
     let mut entries: Vec<Value> = Vec::new();
-    if view != "shows" {
-        let rows = state
-            .store
-            .search_episodes(&terms, LOCAL_SEARCH_LIMIT)
-            .map_err(storage)?;
-        let mut shows: HashMap<String, ShowSummary> = HashMap::new();
-        for row in rows {
-            if !criteria.episode_matches(&row) {
-                continue;
-            }
-            let show = match shows.get(&row.show_key) {
-                Some(show) => show.clone(),
-                None => {
-                    let found = state
-                        .store
-                        .show_by_key(&row.show_key)
-                        .map_err(storage)?
-                        .unwrap_or_else(|| ShowSummary {
-                            feed_url: String::new(),
-                            title: row.album.clone(),
-                            author: row.artist.clone(),
-                            artwork: String::new(),
-                            genre: row.genre.clone(),
-                        });
-                    shows.insert(row.show_key.clone(), found.clone());
-                    found
-                }
-            };
-            entries.push(json!({
-                "track": track_value(state, &row, &show, true, true)
-            }));
+    let mut shows: HashMap<String, ShowSummary> = HashMap::new();
+    for row in rows {
+        if !criteria.episode_matches(&row) {
+            continue;
         }
+        let show = match shows.get(&row.show_key) {
+            Some(show) => show.clone(),
+            None => {
+                let found = state
+                    .store
+                    .show_by_key(&row.show_key)
+                    .map_err(storage)?
+                    .unwrap_or_else(|| ShowSummary {
+                        feed_url: String::new(),
+                        title: row.album.clone(),
+                        author: row.artist.clone(),
+                        artwork: String::new(),
+                        genre: row.genre.clone(),
+                    });
+                shows.insert(row.show_key.clone(), found.clone());
+                found
+            }
+        };
+        entries.push(json!({
+            "track": track_value(state, &row, &show, true, true)
+        }));
     }
 
     let mut notice: Option<(&str, &str)> = None;
-    if view != "episodes" && criteria.title.is_empty() {
-        match directory::apple_search(
-            &state.http,
-            &state.directory.itunes,
-            query,
-            None,
-            SEARCH_TIMEOUT,
-        ) {
+    if let Some(result) = directory_result {
+        match result {
             Ok(shows) => {
                 for show in &shows {
                     if !criteria.show_matches(&show.title, &show.author) {
@@ -1847,9 +1878,8 @@ fn html_to_plain(html: &str) -> String {
     text
 }
 
-/// Plain show notes, truncated to the 256 KiB lyrics cap. `None` when blank.
-fn lyrics_text(summary: &str) -> Option<String> {
-    let plain = html_to_plain(summary);
+/// Cap plain text at the 256 KiB lyrics limit. `None` when blank.
+fn clip_plain(plain: String) -> Option<String> {
     if plain.trim().is_empty() {
         return None;
     }
@@ -1861,6 +1891,70 @@ fn lyrics_text(summary: &str) -> Option<String> {
         end -= 1;
     }
     Some(plain[..end].to_string())
+}
+
+/// Plain show notes, truncated to the 256 KiB lyrics cap. `None` when blank.
+fn lyrics_text(summary: &str) -> Option<String> {
+    clip_plain(html_to_plain(summary))
+}
+
+/// Turn a fetched transcript (plain text, HTML, WebVTT or SRT) into plain
+/// text. Timing lines and cue numbers are dropped; no LRC timing is made.
+fn transcript_to_plain(body: &str) -> Option<String> {
+    let normalized = body.replace("\r\n", "\n").replace('\r', "\n");
+    let raw = if normalized.contains("-->") {
+        let mut kept = String::new();
+        let mut in_note = false;
+        for line in normalized.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("WEBVTT") {
+                continue;
+            }
+            if trimmed.starts_with("NOTE") {
+                in_note = true;
+                continue;
+            }
+            if in_note {
+                if trimmed.is_empty() {
+                    in_note = false;
+                }
+                continue;
+            }
+            if trimmed.contains("-->") {
+                continue;
+            }
+            if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            kept.push_str(line);
+            kept.push('\n');
+        }
+        kept
+    } else {
+        normalized
+    };
+    clip_plain(html_to_plain(&raw))
+}
+
+const TRANSCRIPT_TIMEOUT: Duration = Duration::from_secs(8);
+const TRANSCRIPT_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+/// Fetch a `podcast:transcript` URL and return plain text. `None` on failure.
+fn fetch_podcast_transcript(http: &HttpClient, url: &str) -> Option<String> {
+    if http::check_http_url(url).is_err() {
+        return None;
+    }
+    let options = RequestOptions {
+        timeout: TRANSCRIPT_TIMEOUT,
+        max_body: TRANSCRIPT_MAX_BYTES,
+        ..RequestOptions::default()
+    };
+    let response = http.get(url, &options).ok()?;
+    if response.status != 200 {
+        return None;
+    }
+    let body = String::from_utf8_lossy(&response.body);
+    transcript_to_plain(&body)
 }
 
 fn lyrics(state: &State, params: &Value) -> Result<Value, RpcFailure> {
@@ -1875,6 +1969,23 @@ fn lyrics(state: &State, params: &Value) -> Result<Value, RpcFailure> {
     let Some(row) = state.store.episode_by_key(key).map_err(storage)? else {
         return Ok(Value::Null);
     };
+
+    // Prefer a cached plain transcript, then fetch one lazily.
+    if let Some(cached) = row
+        .transcript
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
+        return Ok(json!({ "text": cached, "synced": false }));
+    }
+    if let Some(url) = row.transcript_url.as_deref() {
+        if let Some(text) = fetch_podcast_transcript(&state.http, url) {
+            let _ = state.store.set_episode_transcript(&row.key, &text);
+            return Ok(json!({ "text": text, "synced": false }));
+        }
+    }
+
     let Some(text) = row
         .summary
         .as_deref()
@@ -4240,5 +4351,105 @@ mod tests {
         assert!(cancel.message.contains("Unknown job"));
         let missing = dispatch(&runtime, "source.job", &json!({})).unwrap_err();
         assert_eq!(missing.code, wire::INVALID_PARAMS);
+    }
+
+    #[test]
+    fn lyrics_fetches_podcast_transcript_once_and_falls_back_to_show_notes() {
+        let transcript = TestServer::start(|req| match req.target.as_str() {
+            "/ep-1.vtt" => response(
+                "200 OK",
+                &[("Content-Type", "text/vtt")],
+                "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nHello <b>world</b>\n\n00:00:02.000 --> 00:00:04.000\nSecond &amp; line\n",
+            ),
+            _ => response("404 Not Found", &[], ""),
+        });
+        let vtt = transcript.url("/ep-1.vtt");
+        let missing = transcript.url("/missing.vtt");
+        let xml = format!(
+            r#"<?xml version="1.0"?><rss version="2.0" xmlns:podcast="https://podcastindex.org/namespace/1.0" xmlns:content="http://purl.org/rss/1.0/modules/content/"><channel><title>Notes Show</title>
+            <item><title>Ep 1</title><guid>ep-1</guid>
+            <content:encoded><![CDATA[<p>Show notes only</p>]]></content:encoded>
+            <podcast:transcript url="{vtt}" type="text/vtt"/>
+            <enclosure url="https://cdn.example/1.mp3" type="audio/mpeg"/></item>
+            <item><title>Ep 2</title><guid>ep-2</guid>
+            <description>Fallback notes</description>
+            <podcast:transcript url="{missing}" type="text/vtt"/>
+            <enclosure url="https://cdn.example/2.mp3" type="audio/mpeg"/></item>
+            </channel></rss>"#
+        );
+        let feed_server = TestServer::start(move |_| response("200 OK", &[], &xml));
+        let feed_url = feed_server.url("/feed.xml");
+        let dir = TempDir::new();
+        subscribe_raw(&dir.0, &feed_url, "Notes Show");
+        let runtime = ready(&dir.0, json!([]), json!({}));
+        let _ = sync_key(&runtime, &feed_url);
+        assert_eq!(transcript.requests(), 0, "listing must not fetch transcripts");
+
+        let ep1 = keys::episode_key(&feed_url, "ep-1");
+        let result = dispatch(&runtime, "source.lyrics", &json!({"key": ep1})).unwrap();
+        assert_eq!(result["synced"], false);
+        assert_eq!(result["text"], "Hello world\n\nSecond & line");
+        assert_eq!(transcript.requests(), 1);
+
+        // The second call uses the cached plain transcript.
+        let again = dispatch(&runtime, "source.lyrics", &json!({"key": ep1})).unwrap();
+        assert_eq!(again["text"], result["text"]);
+        assert_eq!(transcript.requests(), 1);
+
+        // A dead transcript URL falls back to show notes.
+        let ep2 = keys::episode_key(&feed_url, "ep-2");
+        let fallback = dispatch(&runtime, "source.lyrics", &json!({"key": ep2})).unwrap();
+        assert_eq!(fallback["text"], "Fallback notes");
+    }
+
+    #[test]
+    fn open_fails_when_a_refreshed_enclosure_changes_length_then_reopens() {
+        const NEW_AUDIO: &[u8] = b"abcdefghijklmnopqrst";
+        let audio = TestServer::start(|req| match req.target.as_str() {
+            "/new.mp3" => {
+                let range = req.headers.get("range").cloned().unwrap_or_default();
+                let (start, end) = range
+                    .strip_prefix("bytes=")
+                    .and_then(|r| r.split_once('-'))
+                    .and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?)))
+                    .unwrap_or((0, NEW_AUDIO.len() - 1));
+                let end = end.min(NEW_AUDIO.len() - 1);
+                let slice = &NEW_AUDIO[start..=end];
+                let mut out = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    NEW_AUDIO.len(),
+                    slice.len()
+                )
+                .into_bytes();
+                out.extend_from_slice(slice);
+                out
+            }
+            _ => response("404 Not Found", &[], ""),
+        });
+        let old_url = audio.url("/old.mp3");
+        let new_url = audio.url("/new.mp3");
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let first_xml = feed_with_media(&old_url, AUDIO.len() as u64, "");
+        let second_xml = feed_with_media(&new_url, NEW_AUDIO.len() as u64, "");
+        let feed_calls = std::sync::Arc::clone(&calls);
+        let feed_server = TestServer::start(move |_| {
+            let n = feed_calls.fetch_add(1, Ordering::Relaxed);
+            let body = if n == 0 { &first_xml } else { &second_xml };
+            response("200 OK", &[], body)
+        });
+        let feed_url = feed_server.url("/feed.xml");
+        let dir = TempDir::new();
+        subscribe_raw(&dir.0, &feed_url, "Test Show");
+        let runtime = ready(&dir.0, json!([]), json!({}));
+        let key = sync_key(&runtime, &feed_url);
+
+        let failed = dispatch(&runtime, "source.open", &json!({"key": key})).unwrap_err();
+        assert!(failed.message.contains("changed length"), "{}", failed.message);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        // The next open uses the new enclosure and its length.
+        let opened = dispatch(&runtime, "source.open", &json!({"key": key})).unwrap();
+        assert_eq!(opened["length"], NEW_AUDIO.len() as u64);
+        assert_eq!(opened["seekable"], true);
     }
 }
