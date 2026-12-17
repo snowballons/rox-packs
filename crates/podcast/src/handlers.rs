@@ -1,5 +1,6 @@
 //! Method handlers and process state.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -11,7 +12,7 @@ use crate::feed::{self, ParseOptions};
 use crate::http::{self, HttpClient, RequestOptions};
 use crate::keys;
 use crate::refresh::{FeedRefresher, RefreshSource};
-use crate::store::{EpisodeRow, ShowSummary, Store, StoreError, now_unix};
+use crate::store::{self, EpisodeRow, ShowSummary, Store, StoreError, now_unix};
 use crate::stream::{self, StreamRegistry};
 use crate::wire::{self, Features, RpcFailure, TrackInput};
 
@@ -35,6 +36,7 @@ const DIRECTORY_TIMEOUT: Duration = Duration::from_secs(6);
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(9);
 const COVER_TIMEOUT: Duration = Duration::from_secs(8);
 const COVER_MAX_BYTES: usize = 700 * 1024;
+const LOCAL_SEARCH_LIMIT: usize = 2000;
 
 /// Directory endpoints. Tests point these at a local server.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1197,6 +1199,72 @@ fn resolve_url_show(state: &State, raw_url: &str, depth: usize) -> Result<ShowSu
     Ok(summary_from_feed(&feed_url, &parsed))
 }
 
+/// Search criteria from the host: each term must hold. Missing keys mean no
+/// constraint. Terms are folded for case-insensitive compare.
+#[derive(Debug, Default)]
+struct SearchCriteria {
+    artist: Vec<String>,
+    title: Vec<String>,
+    album: Vec<String>,
+    phrases: Vec<String>,
+}
+
+impl SearchCriteria {
+    fn parse(params: &Value) -> Self {
+        let Some(value) = params.get("criteria").filter(|value| value.is_object()) else {
+            return Self::default();
+        };
+        let terms = |key: &str| -> Vec<String> {
+            value
+                .get(key)
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|term| !term.is_empty())
+                        .map(store::fold_text)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        Self {
+            artist: terms("artist"),
+            title: terms("title"),
+            album: terms("album"),
+            phrases: terms("phrases"),
+        }
+    }
+
+    fn episode_matches(&self, row: &EpisodeRow) -> bool {
+        let title = store::fold_text(&row.title);
+        let artist = store::fold_text(&row.artist);
+        let album = store::fold_text(&row.album);
+        self.title.iter().all(|term| title.contains(term))
+            && self.artist.iter().all(|term| artist.contains(term))
+            && self.album.iter().all(|term| album.contains(term))
+            && self
+                .phrases
+                .iter()
+                .all(|term| title.contains(term) || artist.contains(term) || album.contains(term))
+    }
+
+    fn show_matches(&self, title: &str, author: &str) -> bool {
+        if !self.title.is_empty() {
+            return false;
+        }
+        let title = store::fold_text(title);
+        let author = store::fold_text(author);
+        self.album.iter().all(|term| title.contains(term))
+            && self.artist.iter().all(|term| author.contains(term))
+            && self
+                .phrases
+                .iter()
+                .all(|term| title.contains(term) || author.contains(term))
+    }
+}
+
 fn search(state: &State, params: &Value) -> Result<Value, RpcFailure> {
     let query = params
         .get("query")
@@ -1214,33 +1282,104 @@ fn search(state: &State, params: &Value) -> Result<Value, RpcFailure> {
         return Ok(wire::page(&state.features, vec![node], None, None, &[], None, &[]));
     }
 
-    let shows = match directory::apple_search(
-        &state.http,
-        &state.directory.itunes,
-        query,
-        None,
-        SEARCH_TIMEOUT,
-    ) {
-        Ok(shows) => shows,
-        Err(_) => {
-            return Ok(wire::page(
-                &state.features,
-                Vec::new(),
-                None,
-                Some(("info", DIRECTORY_FAILED_NOTICE)),
-                &[],
-                None,
-                &[],
-            ));
+    let view = match params.get("view").and_then(Value::as_str) {
+        None | Some("all") => "all",
+        Some("shows") => "shows",
+        Some("episodes") => "episodes",
+        Some(other) => {
+            return Err(RpcFailure::invalid_params(format!(
+                "Unknown view: {other}"
+            )));
         }
     };
-    let mut entries = Vec::with_capacity(shows.len());
-    for show in &shows {
-        let _ = cache_directory_show(state, show);
-        let subscribed = state.store.is_subscribed(&show.feed_url).unwrap_or(false);
-        entries.push(directory_show_node(state, show, subscribed));
+    let criteria = SearchCriteria::parse(params);
+    let terms: Vec<String> = query.split_whitespace().map(str::to_string).collect();
+
+    let mut entries: Vec<Value> = Vec::new();
+    if view != "shows" {
+        let rows = state
+            .store
+            .search_episodes(&terms, LOCAL_SEARCH_LIMIT)
+            .map_err(storage)?;
+        let mut shows: HashMap<String, ShowSummary> = HashMap::new();
+        for row in rows {
+            if !criteria.episode_matches(&row) {
+                continue;
+            }
+            let show = match shows.get(&row.show_key) {
+                Some(show) => show.clone(),
+                None => {
+                    let found = state
+                        .store
+                        .show_by_key(&row.show_key)
+                        .map_err(storage)?
+                        .unwrap_or_else(|| ShowSummary {
+                            feed_url: String::new(),
+                            title: row.album.clone(),
+                            author: row.artist.clone(),
+                            artwork: String::new(),
+                            genre: row.genre.clone(),
+                        });
+                    shows.insert(row.show_key.clone(), found.clone());
+                    found
+                }
+            };
+            entries.push(json!({
+                "track": track_value(state, &row, &show, true, true)
+            }));
+        }
     }
-    Ok(wire::page(&state.features, entries, None, None, &[], None, &[]))
+
+    let mut notice: Option<(&str, &str)> = None;
+    if view != "episodes" && criteria.title.is_empty() {
+        match directory::apple_search(
+            &state.http,
+            &state.directory.itunes,
+            query,
+            None,
+            SEARCH_TIMEOUT,
+        ) {
+            Ok(shows) => {
+                for show in &shows {
+                    if !criteria.show_matches(&show.title, &show.author) {
+                        continue;
+                    }
+                    let _ = cache_directory_show(state, show);
+                    let subscribed = state.store.is_subscribed(&show.feed_url).unwrap_or(false);
+                    entries.push(directory_show_node(state, show, subscribed));
+                }
+            }
+            Err(_) => notice = Some(("info", DIRECTORY_FAILED_NOTICE)),
+        }
+    }
+
+    let offset = parse_cursor(params.get("cursor"))?;
+    let total = entries.len();
+    let cursor = if offset + wire::PAGE_SIZE < total {
+        Some((offset + wire::PAGE_SIZE).to_string())
+    } else {
+        None
+    };
+    let page_entries: Vec<Value> = if offset >= total {
+        Vec::new()
+    } else {
+        entries[offset..total.min(offset + wire::PAGE_SIZE)].to_vec()
+    };
+    let views: &[(&str, &str)] = &[
+        ("all", "All"),
+        ("shows", "Shows"),
+        ("episodes", "Episodes"),
+    ];
+    let fields: &[(&str, &str, &str)] = &[("published", "Published", "date")];
+    Ok(wire::page(
+        &state.features,
+        page_entries,
+        cursor,
+        notice,
+        views,
+        Some(view),
+        fields,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -2870,5 +3009,145 @@ mod tests {
         let search = dispatch(&runtime, "source.search", &json!({"query": "news"})).unwrap();
         assert_eq!(search["entries"], json!([]));
         assert_eq!(search["notice"]["kind"], "info");
+    }
+
+    #[test]
+    fn search_returns_local_episodes_first_with_views_and_criteria() {
+        let dir = TempDir::new();
+        let server = TestServer::start(|_| response("200 OK", &[], FEED_XML));
+        let feed_url = server.url("/feed.xml");
+        let runtime = ready(
+            &dir.0,
+            json!(["notice", "views", "fields", "go-to", "flags"]),
+            json!({}),
+        );
+        // Cache the show and its episodes. Directory is unreachable.
+        dispatch(&runtime, "source.search", &json!({"query": feed_url})).unwrap();
+
+        let page = dispatch(&runtime, "source.search", &json!({"query": "ep"})).unwrap();
+        assert_eq!(page["view"], "all");
+        assert_eq!(
+            page["views"].as_array().unwrap().iter().map(|v| v["id"].as_str().unwrap()).collect::<Vec<_>>(),
+            vec!["all", "shows", "episodes"]
+        );
+        let entries = page["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["track"]["key"], keys::episode_key(&feed_url, "ep-2"));
+        assert_eq!(entries[0]["track"]["title"], "Ep 2");
+        assert_eq!(entries[0]["track"]["artist"], "Ann Host");
+        assert_eq!(entries[0]["track"]["album"], "Test Show");
+        assert_eq!(entries[1]["track"]["key"], keys::episode_key(&feed_url, "ep-1"));
+        assert_eq!(page["notice"]["kind"], "info");
+        assert_eq!(page["fields"][0]["id"], "published");
+
+        // A title criterion narrows to episodes and skips the directory.
+        let filtered = dispatch(
+            &runtime,
+            "source.search",
+            &json!({
+                "query": "ep 2",
+                "view": "all",
+                "criteria": {"title": ["2"], "phrases": ["Ep"]}
+            }),
+        )
+        .unwrap();
+        let entries = filtered["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["track"]["title"], "Ep 2");
+
+        // Episodes view skips the directory even when it would answer.
+        let episodes = dispatch(
+            &runtime,
+            "source.search",
+            &json!({"query": "ep", "view": "episodes"}),
+        )
+        .unwrap();
+        assert_eq!(episodes["view"], "episodes");
+        assert_eq!(episodes["entries"].as_array().unwrap().len(), 2);
+        assert!(episodes.get("notice").is_none());
+
+        // Shows view has only nodes; with the dead directory it is empty.
+        let shows = dispatch(
+            &runtime,
+            "source.search",
+            &json!({"query": "ep", "view": "shows"}),
+        )
+        .unwrap();
+        assert_eq!(shows["entries"], json!([]));
+        assert_eq!(shows["notice"]["kind"], "info");
+    }
+
+    #[test]
+    fn search_pages_local_episodes_and_applies_show_criteria() {
+        let dir = TempDir::new();
+        let xml = numbered_feed(120);
+        let server = TestServer::start(move |_| response("200 OK", &[], &xml));
+        let feed_url = server.url("/feed.xml");
+        let runtime = ready(&dir.0, json!(["views", "go-to"]), json!({}));
+        dispatch(&runtime, "source.search", &json!({"query": feed_url})).unwrap();
+
+        let first = dispatch(
+            &runtime,
+            "source.search",
+            &json!({"query": "Ep", "view": "episodes", "cursor": null}),
+        )
+        .unwrap();
+        assert_eq!(first["entries"].as_array().unwrap().len(), 100);
+        assert_eq!(first["cursor"], "100");
+
+        let second = dispatch(
+            &runtime,
+            "source.search",
+            &json!({"query": "Ep", "view": "episodes", "cursor": "100"}),
+        )
+        .unwrap();
+        assert_eq!(second["entries"].as_array().unwrap().len(), 20);
+        assert_eq!(second["cursor"], Value::Null);
+
+        let bad_view = dispatch(
+            &runtime,
+            "source.search",
+            &json!({"query": "Ep", "view": "albums"}),
+        )
+        .unwrap_err();
+        assert_eq!(bad_view.code, wire::INVALID_PARAMS);
+
+        // Directory shows obey album and artist criteria.
+        let body = json!({"results": [{
+            "feedUrl": "https://example.com/dir.xml",
+            "collectionName": "Dir Show",
+            "artistName": "Dir Author"
+        }]})
+        .to_string();
+        let directory_server = TestServer::start(move |_| response("200 OK", &[], &body));
+        let endpoints = DirectoryEndpoints {
+            itunes: directory_server.url(""),
+            charts: directory_server.url(""),
+        };
+        let runtime = ready_with_directory(&dir.0, json!(["views"]), json!({}), endpoints);
+        let kept = dispatch(
+            &runtime,
+            "source.search",
+            &json!({
+                "query": "night",
+                "view": "shows",
+                "criteria": {"album": ["dir"], "artist": ["author"]}
+            }),
+        )
+        .unwrap();
+        assert_eq!(kept["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(kept["entries"][0]["node"]["title"], "Dir Show");
+
+        let dropped = dispatch(
+            &runtime,
+            "source.search",
+            &json!({
+                "query": "night",
+                "view": "shows",
+                "criteria": {"album": ["other"]}
+            }),
+        )
+        .unwrap();
+        assert_eq!(dropped["entries"], json!([]));
     }
 }

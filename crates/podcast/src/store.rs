@@ -15,7 +15,12 @@ use sha2::{Digest, Sha256};
 use crate::feed::ParsedFeed;
 
 pub const DB_FILE: &str = "podcasts.db";
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
+
+/// Folded text for case-insensitive search.
+pub fn fold_text(text: &str) -> String {
+    text.to_lowercase()
+}
 
 /// First 24 hex characters of SHA-256 of the UTF-8 text.
 pub fn short_hash(text: &str) -> String {
@@ -242,9 +247,10 @@ impl Store {
                      key, show_key, guid, title, artist, album, genre, published,
                      published_at, year, season, episode_no, duration_ms, codec,
                      bitrate_kbps, enclosure_url, length, page_url, art_url, chapters,
-                     summary, sort_order, updated_at)
+                     summary, sort_order, updated_at, title_folded, artist_folded,
+                     album_folded)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                         ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
+                         ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)
                  ON CONFLICT(key) DO UPDATE SET
                      show_key = excluded.show_key,
                      guid = excluded.guid,
@@ -267,7 +273,10 @@ impl Store {
                      chapters = excluded.chapters,
                      summary = excluded.summary,
                      sort_order = excluded.sort_order,
-                     updated_at = excluded.updated_at",
+                     updated_at = excluded.updated_at,
+                     title_folded = excluded.title_folded,
+                     artist_folded = excluded.artist_folded,
+                     album_folded = excluded.album_folded",
             )?;
             for (order, ep) in feed.episodes.iter().enumerate() {
                 let chapters: Vec<serde_json::Value> = ep
@@ -301,7 +310,10 @@ impl Store {
                     chapters_json,
                     ep.summary,
                     order as i64,
-                    now
+                    now,
+                    fold_text(&ep.title),
+                    fold_text(artist),
+                    fold_text(&feed.title)
                 ])?;
             }
         }
@@ -648,6 +660,55 @@ impl Store {
         Ok(episodes)
     }
 
+    /// Local episode search: every folded term must occur in the title,
+    /// artist, or album. Newer episodes first.
+    pub fn search_episodes(&self, terms: &[String], limit: usize) -> Result<Vec<EpisodeRow>> {
+        let terms: Vec<String> = terms
+            .iter()
+            .map(|term| fold_text(term.trim()))
+            .filter(|term| !term.is_empty())
+            .collect();
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sql = String::from(
+            "SELECT key, title, artist, album, genre, published, year, season,
+                    episode_no, duration_ms, codec, bitrate_kbps, enclosure_url,
+                    length, page_url, art_url, chapters, summary, downloaded_path,
+                    show_key, guid
+             FROM episodes WHERE ",
+        );
+        for index in 0..terms.len() {
+            if index > 0 {
+                sql.push_str(" AND ");
+            }
+            let n = index + 1;
+            sql.push_str(&format!(
+                "(instr(COALESCE(title_folded, ''), ?{n}) > 0
+                  OR instr(COALESCE(artist_folded, ''), ?{n}) > 0
+                  OR instr(COALESCE(album_folded, ''), ?{n}) > 0)"
+            ));
+        }
+        let limit_index = terms.len() + 1;
+        sql.push_str(&format!(
+            " ORDER BY published_at IS NULL, published_at DESC,
+                     COALESCE(sort_order, 0) ASC, key ASC LIMIT ?{limit_index}"
+        ));
+        let mut params: Vec<rusqlite::types::Value> = terms
+            .into_iter()
+            .map(rusqlite::types::Value::Text)
+            .collect();
+        params.push(rusqlite::types::Value::Integer(limit as i64));
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(params), map_episode_row)?;
+        let mut episodes = Vec::new();
+        for row in rows {
+            episodes.push(row?);
+        }
+        Ok(episodes)
+    }
+
     /// One episode row by its key.
     pub fn episode_by_key(&self, key: &str) -> Result<Option<EpisodeRow>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
@@ -855,7 +916,10 @@ fn migrate(conn: &mut Connection) -> Result<()> {
             summary TEXT,
             downloaded_path TEXT,
             sort_order INTEGER,
-            updated_at INTEGER
+            updated_at INTEGER,
+            title_folded TEXT,
+            artist_folded TEXT,
+            album_folded TEXT
         );
         CREATE TABLE IF NOT EXISTS charts (
             country TEXT PRIMARY KEY,
@@ -869,6 +933,35 @@ fn migrate(conn: &mut Connection) -> Result<()> {
             ON episodes(show_key, published_at DESC);
         CREATE INDEX IF NOT EXISTS idx_episodes_title ON episodes(title);",
     )?;
+
+    for column in ["title_folded", "artist_folded", "album_folded"] {
+        add_column_if_missing(&tx, "episodes", column, "TEXT")?;
+    }
+
+    // Fold episode search columns for rows written before the column existed.
+    let pending_episodes: Vec<(String, String, String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT key, COALESCE(title, ''), COALESCE(artist, ''), COALESCE(album, '')
+             FROM episodes
+             WHERE title_folded IS NULL OR artist_folded IS NULL OR album_folded IS NULL",
+        )?;
+        stmt.query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?
+        .collect::<std::result::Result<_, _>>()?
+    };
+    for (key, title, artist, album) in pending_episodes {
+        tx.execute(
+            "UPDATE episodes SET title_folded = ?1, artist_folded = ?2,
+                 album_folded = ?3 WHERE key = ?4",
+            rusqlite::params![
+                fold_text(&title),
+                fold_text(&artist),
+                fold_text(&album),
+                key
+            ],
+        )?;
+    }
 
     // Backfill show keys from the original feed URL.
     for table in ["subscriptions", "shows"] {
