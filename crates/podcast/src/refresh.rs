@@ -176,6 +176,12 @@ impl FeedRefresher {
             .feed_cache(url)
             .map_err(|e| RefreshError::new(format!("Database error: {e}")))?;
 
+        // A moved feed keeps its original key but is fetched from current_url.
+        let fetch_url = store
+            .current_url_for_key(&crate::store::show_key(url))
+            .map_err(|e| RefreshError::new(format!("Database error: {e}")))?
+            .unwrap_or_else(|| url.to_string());
+
         let request = RequestOptions {
             timeout,
             max_body: feed::MAX_FEED_BODY,
@@ -184,7 +190,7 @@ impl FeedRefresher {
             range: None,
         };
 
-        let response = match self.http.get(url, &request) {
+        let response = match self.http.get(&fetch_url, &request) {
             Ok(response) => response,
             Err(error) => {
                 return self.fallback(
@@ -552,5 +558,40 @@ mod tests {
             assert_eq!(handle.join().unwrap(), "Refresh Show");
         }
         assert_eq!(server.requests(), 1);
+    }
+
+    #[test]
+    fn moved_feed_is_fetched_from_current_url_with_the_original_key() {
+        let dir = TempDir::new();
+        let store = Store::open(&dir.0).unwrap();
+        let server = TestServer::start(|_| response("200 OK", &[], FEED_XML));
+        let old_url = "http://127.0.0.1:9/old.xml";
+        let new_url = server.url(FEED_URL_PATH);
+        store
+            .cache_show(old_url, "Refresh Show", "Ann", "", "", None, None)
+            .unwrap();
+        {
+            let conn = rusqlite::Connection::open(dir.0.join(store::DB_FILE)).unwrap();
+            conn.execute(
+                "UPDATE shows SET current_url = ?1 WHERE show_key = ?2",
+                rusqlite::params![new_url, store::show_key(old_url)],
+            )
+            .unwrap();
+        }
+
+        let refresher = FeedRefresher::new();
+        let result = fetch(&refresher, &store, old_url, false).unwrap();
+        assert_eq!(result.source, RefreshSource::Fresh);
+        assert_eq!(result.feed.title, "Refresh Show");
+        assert_eq!(server.requests(), 1);
+        // Rows stay under the original feed URL key.
+        let keys = store.episode_keys(&store::show_key(old_url)).unwrap();
+        assert_eq!(
+            keys,
+            vec![
+                crate::keys::episode_key(old_url, "ep-2"),
+                crate::keys::episode_key(old_url, "ep-1"),
+            ]
+        );
     }
 }

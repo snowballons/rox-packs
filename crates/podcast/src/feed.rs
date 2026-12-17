@@ -80,6 +80,8 @@ pub struct ParsedFeed {
     pub link: String,
     pub podcast_guid: Option<String>,
     pub new_feed_url: Option<String>,
+    /// Number of `<item>` elements in the channel before filtering.
+    pub item_count: usize,
     pub episodes: Vec<ParsedEpisode>,
 }
 
@@ -918,7 +920,9 @@ pub fn parse_feed_xml(xml: &str, feed_url: &str, options: &ParseOptions) -> Resu
     let show_key = keys::show_key(feed_url);
 
     let mut raw: Vec<RawEpisode> = Vec::new();
+    let mut item_count = 0usize;
     for (index, item) in channel.children_named(None, "item").enumerate() {
+        item_count += 1;
         if let Some(episode) = parse_episode(item, &show_key, index) {
             raw.push(episode);
         }
@@ -973,6 +977,7 @@ pub fn parse_feed_xml(xml: &str, feed_url: &str, options: &ParseOptions) -> Resu
         link,
         podcast_guid,
         new_feed_url,
+        item_count,
         episodes,
     })
 }

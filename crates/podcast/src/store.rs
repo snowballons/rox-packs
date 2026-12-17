@@ -436,20 +436,60 @@ impl Store {
         Ok(feed_url)
     }
 
-    /// Find an existing show by original feed URL or current URL.
+    /// Find an existing show by original feed URL, current URL, or podcast guid.
     pub fn find_show_by_url(&self, url: &str) -> Result<Option<(String, String)>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let trimmed = url.trim();
         let found = conn
             .query_row(
                 "SELECT feed_url, show_key FROM shows
-                 WHERE feed_url = ?1 OR current_url = ?1
+                 WHERE feed_url = ?1 OR current_url = ?1 OR podcast_guid = ?1
                  UNION ALL
                  SELECT feed_url, show_key FROM subscriptions
-                 WHERE feed_url = ?1 OR current_url = ?1
+                 WHERE feed_url = ?1 OR current_url = ?1 OR podcast_guid = ?1
                  LIMIT 1",
                 [trimmed],
                 |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        Ok(found)
+    }
+
+    /// Find an existing show by its `podcast:guid` value.
+    pub fn find_show_by_podcast_guid(&self, guid: &str) -> Result<Option<(String, String)>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let trimmed = guid.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let found = conn
+            .query_row(
+                "SELECT feed_url, show_key FROM shows
+                 WHERE podcast_guid = ?1
+                 UNION ALL
+                 SELECT feed_url, show_key FROM subscriptions
+                 WHERE podcast_guid = ?1
+                 LIMIT 1",
+                [trimmed],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        Ok(found)
+    }
+
+    /// Current URL (after a redirect or `itunes:new-feed-url`) for a show key.
+    pub fn current_url_for_key(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let found: Option<String> = conn
+            .query_row(
+                "SELECT current_url FROM shows
+                 WHERE show_key = ?1 AND current_url IS NOT NULL AND current_url <> ''
+                 UNION ALL
+                 SELECT current_url FROM subscriptions
+                 WHERE show_key = ?1 AND current_url IS NOT NULL AND current_url <> ''
+                 LIMIT 1",
+                [key],
+                |row| row.get(0),
             )
             .optional()?;
         Ok(found)

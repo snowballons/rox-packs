@@ -54,6 +54,8 @@ impl Default for DirectoryEndpoints {
 
 const EMPTY_SUBSCRIPTIONS_NOTICE: &str = "No subscriptions yet. Subscribe from a show, or use Add Podcast by RSS URL. Turn on Keep in the Library to copy episodes into the library.";
 const CACHED_EPISODES_NOTICE: &str = "Could not refresh this feed. Showing cached episodes.";
+const DIRECTORY_FAILED_NOTICE: &str = "Could not reach the podcast directory. Try again later.";
+const NO_AUDIO_NOTICE: &str = "This show lists episodes, but none have audio this player can play.";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
@@ -496,7 +498,15 @@ fn browse_home(state: &State) -> Result<Value, RpcFailure> {
         .take(HOME_SHELF)
         .map(|show| show_node(state, show, true))
         .collect();
-    let mut entries = wire::section(&state.features, "Subscribed Podcasts", sub_nodes, true);
+    let sub_subtitle = (subs.len() > HOME_SHELF)
+        .then(|| format!("Showing {HOME_SHELF} of {} subscriptions", subs.len()));
+    let mut entries = wire::section(
+        &state.features,
+        "Subscribed Podcasts",
+        sub_subtitle.as_deref(),
+        sub_nodes,
+        true,
+    );
 
     // A slow or failed charts call drops the shelf; subscriptions stay.
     if let Ok(shows) = load_charts(state) {
@@ -512,7 +522,15 @@ fn browse_home(state: &State) -> Result<Value, RpcFailure> {
             "Top Charts ({})",
             state.config.country.to_ascii_uppercase()
         );
-        entries.extend(wire::section(&state.features, &heading, top_nodes, true));
+        let chart_subtitle = (shows.len() > HOME_SHELF)
+            .then(|| format!("Showing {HOME_SHELF} of {} shows", shows.len()));
+        entries.extend(wire::section(
+            &state.features,
+            &heading,
+            chart_subtitle.as_deref(),
+            top_nodes,
+            true,
+        ));
     }
     Ok(wire::page(
         &state.features,
@@ -526,7 +544,20 @@ fn browse_home(state: &State) -> Result<Value, RpcFailure> {
 }
 
 fn browse_charts(state: &State) -> Result<Value, RpcFailure> {
-    let shows = load_charts(state)?;
+    let shows = match load_charts(state) {
+        Ok(shows) => shows,
+        Err(_) => {
+            return Ok(wire::page(
+                &state.features,
+                Vec::new(),
+                None,
+                Some(("info", DIRECTORY_FAILED_NOTICE)),
+                &[],
+                None,
+                &[],
+            ));
+        }
+    };
     let entries: Vec<Value> = shows
         .iter()
         .map(|show| {
@@ -570,14 +601,26 @@ fn browse_genre(state: &State, rest: &str) -> Result<Value, RpcFailure> {
     let (genre_id, genre_name) = rest
         .split_once(':')
         .ok_or_else(|| RpcFailure::invalid_params(format!("Unknown node: genre:{rest}")))?;
-    let shows = directory::apple_search(
+    let shows = match directory::apple_search(
         &state.http,
         &state.directory.itunes,
         genre_name,
         Some(genre_id),
         DIRECTORY_TIMEOUT,
-    )
-    .map_err(RpcFailure::failure)?;
+    ) {
+        Ok(shows) => shows,
+        Err(_) => {
+            return Ok(wire::page(
+                &state.features,
+                Vec::new(),
+                None,
+                Some(("info", DIRECTORY_FAILED_NOTICE)),
+                &[],
+                None,
+                &[],
+            ));
+        }
+    };
     let entries: Vec<Value> = shows
         .iter()
         .map(|show| {
@@ -651,6 +694,12 @@ fn browse_show(state: &State, show_key: &str, params: &Value) -> Result<Value, R
             }
             notice = Some(("info", CACHED_EPISODES_NOTICE));
         }
+    }
+    if let Ok(result) = &refresh
+        && result.feed.item_count > 0
+        && result.feed.episodes.is_empty()
+    {
+        notice = Some(("info", NO_AUDIO_NOTICE));
     }
 
     let rows = state.store.episode_rows(show_key).map_err(storage)?;
@@ -1106,6 +1155,20 @@ fn resolve_url_show(state: &State, raw_url: &str, depth: usize) -> Result<ShowSu
     )
     .map_err(|error| RpcFailure::failure(format!("Cannot parse feed URL: {error}")))?;
 
+    // A feed with the same podcast:guid as a known show is that show.
+    if let Some(guid) = parsed.podcast_guid.as_deref()
+        && let Some((existing_url, _key)) = state
+            .store
+            .find_show_by_podcast_guid(guid)
+            .map_err(storage)?
+        && let Some(known) = state
+            .store
+            .show_by_key(&keys::show_key(&existing_url))
+            .map_err(storage)?
+    {
+        return Ok(known);
+    }
+
     let feed_url = url.to_string();
     let current_url = parsed
         .new_feed_url
@@ -1151,14 +1214,26 @@ fn search(state: &State, params: &Value) -> Result<Value, RpcFailure> {
         return Ok(wire::page(&state.features, vec![node], None, None, &[], None, &[]));
     }
 
-    let shows = directory::apple_search(
+    let shows = match directory::apple_search(
         &state.http,
         &state.directory.itunes,
         query,
         None,
         SEARCH_TIMEOUT,
-    )
-    .map_err(RpcFailure::failure)?;
+    ) {
+        Ok(shows) => shows,
+        Err(_) => {
+            return Ok(wire::page(
+                &state.features,
+                Vec::new(),
+                None,
+                Some(("info", DIRECTORY_FAILED_NOTICE)),
+                &[],
+                None,
+                &[],
+            ));
+        }
+    };
     let mut entries = Vec::with_capacity(shows.len());
     for show in &shows {
         let _ = cache_directory_show(state, show);
@@ -1786,6 +1861,10 @@ mod tests {
         let page = dispatch(&runtime, "source.browse", &json!({"node": "home"})).unwrap();
         let entries = page["entries"].as_array().unwrap();
         assert_eq!(entries[0]["section"]["title"], "Subscribed Podcasts");
+        assert_eq!(
+            entries[0]["section"]["subtitle"],
+            "Showing 12 of 14 subscriptions"
+        );
         assert_eq!(entries[0]["section"]["layout"], "tiles");
         // 1 heading + 12 show nodes.
         assert_eq!(entries.len(), 13);
@@ -2718,5 +2797,78 @@ mod tests {
         .unwrap();
         assert_eq!(added_again["flags"][&show_id], json!(["subscribed"]));
         assert!(snapshot(&runtime).unwrap().store.is_subscribed(&feed_url).unwrap());
+    }
+
+    #[test]
+    fn search_by_another_feed_url_reuses_a_show_by_podcast_guid() {
+        let dir = TempDir::new();
+        let xml = r#"<?xml version="1.0"?><rss version="2.0"
+            xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd"
+            xmlns:podcast="https://podcastindex.org/namespace/1.0">
+            <channel><title>Guid Show</title><itunes:author>Ann</itunes:author>
+            <podcast:guid>shared-guid-1</podcast:guid>
+            <item><title>Ep</title><guid>ep-1</guid>
+            <enclosure url="https://cdn.example/e.mp3" type="audio/mpeg"/>
+            </item></channel></rss>"#;
+        let server = TestServer::start(move |_| response("200 OK", &[], xml));
+        let original = server.url("/original.xml");
+        let other = server.url("/other.xml");
+        let runtime = ready(&dir.0, json!([]), json!({}));
+
+        let first = dispatch(&runtime, "source.search", &json!({"query": original})).unwrap();
+        assert_eq!(first["entries"][0]["node"]["id"], keys::show_id(&original));
+
+        let second = dispatch(&runtime, "source.search", &json!({"query": other})).unwrap();
+        assert_eq!(second["entries"][0]["node"]["id"], keys::show_id(&original));
+        let state = snapshot(&runtime).unwrap();
+        assert!(state.store.show_by_key(&keys::show_key(&other)).unwrap().is_none());
+    }
+
+    #[test]
+    fn show_with_no_playable_audio_gets_an_info_notice() {
+        let dir = TempDir::new();
+        let xml = r#"<?xml version="1.0"?><rss version="2.0">
+            <channel><title>Video Show</title>
+            <item><title>Video Ep</title><guid>v1</guid>
+            <enclosure url="https://cdn.example/v.mp4" type="video/mp4"/>
+            </item></channel></rss>"#;
+        let server = TestServer::start(move |_| response("200 OK", &[], xml));
+        let feed_url = server.url("/feed.xml");
+        subscribe_raw(&dir.0, &feed_url, "Video Show");
+        let runtime = ready(&dir.0, json!(["notice"]), json!({}));
+
+        let page = dispatch(
+            &runtime,
+            "source.browse",
+            &json!({"node": keys::show_id(&feed_url)}),
+        )
+        .unwrap();
+        assert_eq!(page["entries"], json!([]));
+        assert_eq!(page["notice"]["kind"], "info");
+        assert!(page["notice"]["text"].as_str().unwrap().contains("none have audio"));
+    }
+
+    #[test]
+    fn directory_failures_show_a_notice_instead_of_an_error() {
+        let dir = TempDir::new();
+        let runtime = ready(&dir.0, json!(["notice"]), json!({}));
+
+        let charts = dispatch(&runtime, "source.browse", &json!({"node": "charts"})).unwrap();
+        assert_eq!(charts["entries"], json!([]));
+        assert_eq!(charts["notice"]["kind"], "info");
+        assert!(charts["notice"]["text"].as_str().unwrap().contains("directory"));
+
+        let genre = dispatch(
+            &runtime,
+            "source.browse",
+            &json!({"node": "genre:1318:Technology"}),
+        )
+        .unwrap();
+        assert_eq!(genre["entries"], json!([]));
+        assert_eq!(genre["notice"]["kind"], "info");
+
+        let search = dispatch(&runtime, "source.search", &json!({"query": "news"})).unwrap();
+        assert_eq!(search["entries"], json!([]));
+        assert_eq!(search["notice"]["kind"], "info");
     }
 }
