@@ -1,7 +1,7 @@
 //! Method handlers and process state.
 
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use crate::directory::{self, DirectoryShow};
 use crate::feed::{self, ParseOptions};
 use crate::http::{self, HttpClient, RequestOptions};
+use crate::jobs::{self, Jobs};
 use crate::keys;
 use crate::refresh::{FeedRefresher, RefreshSource};
 use crate::store::{self, EpisodeRow, ShowSummary, Store, StoreError, now_unix};
@@ -64,6 +65,7 @@ pub struct Config {
     pub country: String,
     pub max_episodes: u32,
     pub include_trailers: bool,
+    pub download_dir: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -72,6 +74,7 @@ impl Default for Config {
             country: DEFAULT_COUNTRY.to_string(),
             max_episodes: DEFAULT_MAX_EPISODES,
             include_trailers: false,
+            download_dir: None,
         }
     }
 }
@@ -97,6 +100,7 @@ pub struct Runtime {
     pub http: HttpClient,
     pub streams: Arc<Mutex<StreamRegistry>>,
     pub directory: DirectoryEndpoints,
+    pub jobs: Arc<Jobs>,
     pub ready: bool,
 }
 
@@ -113,6 +117,7 @@ impl Default for Runtime {
             http: HttpClient::new(),
             streams: Arc::new(Mutex::new(StreamRegistry::default())),
             directory: DirectoryEndpoints::default(),
+            jobs: Arc::new(Jobs::new()),
             ready: false,
         }
     }
@@ -137,11 +142,30 @@ impl std::fmt::Debug for Runtime {
 struct State {
     features: Features,
     config: Config,
+    data_dir: PathBuf,
     store: Arc<Store>,
     refresher: Arc<FeedRefresher>,
     http: HttpClient,
     streams: Arc<Mutex<StreamRegistry>>,
     directory: DirectoryEndpoints,
+    jobs: Arc<Jobs>,
+}
+
+impl State {
+    /// `download_dir` resolved against `data_dir`; `None` means the default.
+    fn download_dir(&self) -> Option<PathBuf> {
+        resolve_download_dir(self.config.download_dir.as_deref(), &self.data_dir)
+    }
+}
+
+fn resolve_download_dir(raw: Option<&Path>, data_dir: &Path) -> Option<PathBuf> {
+    raw.map(|dir| {
+        if dir.is_absolute() {
+            dir.to_path_buf()
+        } else {
+            data_dir.join(dir)
+        }
+    })
 }
 
 fn snapshot(runtime: &Mutex<Runtime>) -> Result<State, RpcFailure> {
@@ -153,14 +177,20 @@ fn snapshot(runtime: &Mutex<Runtime>) -> Result<State, RpcFailure> {
         .store
         .clone()
         .ok_or_else(|| RpcFailure::failure("Plugin store is not open"))?;
+    let data_dir = guard
+        .data_dir
+        .clone()
+        .ok_or_else(|| RpcFailure::failure("Plugin data directory is not set"))?;
     Ok(State {
         features: guard.features.clone(),
         config: guard.config.clone(),
+        data_dir,
         store,
         refresher: Arc::clone(&guard.refresher),
         http: guard.http.clone(),
         streams: Arc::clone(&guard.streams),
         directory: guard.directory.clone(),
+        jobs: Arc::clone(&guard.jobs),
     })
 }
 
@@ -206,11 +236,21 @@ fn resolve_include_trailers(config: &Value) -> bool {
         .unwrap_or(false)
 }
 
+fn resolve_download_config(config: &Value) -> Option<PathBuf> {
+    config
+        .get("download_dir")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+}
+
 pub fn parse_config(config: &Value, locale: &str) -> Config {
     Config {
         country: resolve_country(config, locale),
         max_episodes: resolve_max_episodes(config),
         include_trailers: resolve_include_trailers(config),
+        download_dir: resolve_download_config(config),
     }
 }
 
@@ -245,9 +285,12 @@ fn hello(runtime: &mut Runtime, params: &Value) -> Result<Value, RpcFailure> {
     let data_dir = PathBuf::from(data_dir);
     let store = Store::open(&data_dir)
         .map_err(|e| RpcFailure::failure(format!("Cannot open database: {e}")))?;
+    let parsed_config = parse_config(&config, &locale);
+    let download_dir = resolve_download_dir(parsed_config.download_dir.as_deref(), &data_dir);
+    jobs::clean_stale_temps(&jobs::download_root(&data_dir, download_dir.as_deref()));
 
     runtime.features = Features::from_value(object.get("features"));
-    runtime.config = parse_config(&config, &locale);
+    runtime.config = parsed_config;
     runtime.locale = locale;
     runtime.platform = platform;
     runtime.data_dir = Some(data_dir);
@@ -334,7 +377,7 @@ fn track_value(
     } else {
         row.album.as_str()
     };
-    let flags = include_flags.then(Vec::new);
+    let flags = include_flags.then(|| episode_flags(row));
     wire::track_body(
         &state.features,
         &TrackInput {
@@ -355,6 +398,20 @@ fn track_value(
             flags,
         },
     )
+}
+
+/// Flags for one episode row: `downloaded` only when the file is on disk.
+fn episode_flags(row: &EpisodeRow) -> Vec<String> {
+    let downloaded = row
+        .downloaded_path
+        .as_deref()
+        .filter(|path| !path.is_empty())
+        .is_some_and(|path| Path::new(path).is_file());
+    if downloaded {
+        vec!["downloaded".to_string()]
+    } else {
+        Vec::new()
+    }
 }
 
 fn parse_cursor(value: Option<&Value>) -> Result<usize, RpcFailure> {
@@ -461,6 +518,17 @@ fn browse_roots(state: &State) -> Value {
             "subs",
             "Subscriptions",
             "Your saved shows",
+            false,
+            Some("folder"),
+            None,
+            None,
+            false,
+        ),
+        wire::node_entry(
+            &state.features,
+            "downloads",
+            "Downloads",
+            "Downloaded episodes",
             false,
             Some("folder"),
             None,
@@ -667,6 +735,60 @@ fn browse_subscriptions(state: &State) -> Result<Value, RpcFailure> {
     ))
 }
 
+fn browse_downloads(state: &State, params: &Value) -> Result<Value, RpcFailure> {
+    let rows: Vec<EpisodeRow> = state
+        .store
+        .downloaded_episodes()
+        .map_err(storage)?
+        .into_iter()
+        .filter(|row| {
+            row.downloaded_path
+                .as_deref()
+                .is_some_and(|path| !path.is_empty() && Path::new(path).is_file())
+        })
+        .collect();
+
+    let offset = parse_cursor(params.get("cursor"))?;
+    let total = rows.len();
+    let cursor = if offset + SHOW_PAGE_SIZE < total {
+        Some((offset + SHOW_PAGE_SIZE).to_string())
+    } else {
+        None
+    };
+    let page_rows: &[EpisodeRow] = if offset >= total {
+        &[]
+    } else {
+        &rows[offset..total.min(offset + SHOW_PAGE_SIZE)]
+    };
+    let mut entries = Vec::with_capacity(page_rows.len());
+    for row in page_rows {
+        let show = state
+            .store
+            .show_by_key(&row.show_key)
+            .map_err(storage)?
+            .unwrap_or_else(|| ShowSummary {
+                feed_url: String::new(),
+                title: row.album.clone(),
+                author: row.artist.clone(),
+                artwork: String::new(),
+                genre: row.genre.clone(),
+            });
+        entries.push(json!({
+            "track": track_value(state, row, &show, true, true)
+        }));
+    }
+    let fields: &[(&str, &str, &str)] = &[("published", "Published", "date")];
+    Ok(wire::page(
+        &state.features,
+        entries,
+        cursor,
+        None,
+        &[],
+        None,
+        fields,
+    ))
+}
+
 fn browse_show(state: &State, show_key: &str, params: &Value) -> Result<Value, RpcFailure> {
     let feed_url = state
         .store
@@ -777,6 +899,7 @@ fn browse(state: &State, params: &Value) -> Result<Value, RpcFailure> {
         None => Ok(browse_roots(state)),
         Some("home") => browse_home(state),
         Some("subs") => browse_subscriptions(state),
+        Some("downloads") => browse_downloads(state, params),
         Some("charts") => browse_charts(state),
         Some("categories") => Ok(browse_categories(state)),
         Some(id) if id.starts_with("genre:") => browse_genre(state, &id[6..]),
@@ -894,6 +1017,50 @@ fn open(state: &State, params: &Value) -> Result<Value, RpcFailure> {
         .episode_by_key(key)
         .map_err(storage)?
         .ok_or_else(|| RpcFailure::failure(format!("Unknown track key: {key}")))?;
+
+    // A downloaded file plays without the network when its size matches.
+    if let Some(downloaded) = row
+        .downloaded_path
+        .as_deref()
+        .filter(|path| !path.is_empty())
+    {
+        let path = PathBuf::from(downloaded);
+        if let Ok(meta) = std::fs::metadata(&path)
+            && meta.is_file()
+        {
+            let size = meta.len();
+            let stored_length = row.length.filter(|len| *len > 0).map(|len| len as u64);
+            let length_ok = match stored_length {
+                Some(length) => size == length,
+                None => size > 0,
+            };
+            if length_ok {
+                let chapters = stream::chapters_from_json(row.chapters.as_deref());
+                let instance = stream::StreamInstance::file(
+                    path.clone(),
+                    Some(size),
+                    chapters.clone(),
+                );
+                let stream_id = state
+                    .streams
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(instance);
+                return Ok(open_answer(
+                    state,
+                    stream_id,
+                    stream::hint_for_url(&path.to_string_lossy()),
+                    Some(size),
+                    true,
+                    &chapters,
+                    row.duration_ms,
+                ));
+            }
+        }
+        // Missing, empty or wrong-sized file: fall back to the network.
+        let _ = state.store.set_episode_downloaded(key, None);
+    }
+
     let mut url = match row.enclosure_url.as_deref().map(str::trim) {
         Some(url) if !url.is_empty() => url.to_string(),
         _ => {
@@ -1013,16 +1180,37 @@ fn open(state: &State, params: &Value) -> Result<Value, RpcFailure> {
         .unwrap_or_else(|e| e.into_inner())
         .insert(instance);
 
+    Ok(open_answer(
+        state,
+        stream_id,
+        stream::hint_for_url(&url),
+        length,
+        probe.seekable,
+        &chapters,
+        row.duration_ms,
+    ))
+}
+
+/// Build the `source.open` answer, with optional parts only when listed.
+fn open_answer(
+    state: &State,
+    stream_id: String,
+    hint: &str,
+    length: Option<u64>,
+    seekable: bool,
+    chapters: &[feed::Chapter],
+    duration_ms: i64,
+) -> Value {
     let mut result = json!({
         "stream": stream_id,
-        "hint": stream::hint_for_url(&url),
+        "hint": hint,
         "length": length,
-        "seekable": probe.seekable,
+        "seekable": seekable,
         "live": false,
         "buffer": "ahead",
     });
     if state.features.has("open-duration") {
-        result["duration_ms"] = json!(row.duration_ms.max(0) as u64);
+        result["duration_ms"] = json!(duration_ms.max(0) as u64);
     }
     if state.features.has("chapters") && !chapters.is_empty() {
         let list: Vec<Value> = chapters
@@ -1036,7 +1224,7 @@ fn open(state: &State, params: &Value) -> Result<Value, RpcFailure> {
             .collect();
         result["chapters"] = Value::Array(list);
     }
-    Ok(result)
+    result
 }
 
 const CHAPTERS_TIMEOUT: Duration = Duration::from_secs(4);
@@ -1805,6 +1993,215 @@ fn add_feed_action(state: &State, params: &Value) -> Result<Value, RpcFailure> {
     Ok(json!({ "message": format!("Added {}", show.title) }))
 }
 
+fn download_action(state: &State, items: &[String]) -> Result<Value, RpcFailure> {
+    let max_episodes = state.config.max_episodes as usize;
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut work: Vec<jobs::DownloadItem> = Vec::new();
+    let mut push_row = |row: EpisodeRow, seen: &mut HashSet<String>, work: &mut Vec<jobs::DownloadItem>| {
+        if !episode_flags(&row).iter().any(|flag| flag == "downloaded") {
+            if let Some(url) = row
+                .enclosure_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|url| !url.is_empty())
+            {
+                if seen.insert(row.key.clone()) {
+                    work.push(jobs::DownloadItem {
+                        key: row.key.clone(),
+                        title: row.title.clone(),
+                        url: url.to_string(),
+                        show_key: row.show_key.clone(),
+                    });
+                }
+            }
+        }
+    };
+
+    for item in items {
+        if item.starts_with(keys::EPISODE_PREFIX) {
+            if let Some(row) = state.store.episode_by_key(item).map_err(storage)? {
+                push_row(row, &mut seen, &mut work);
+            }
+        } else if let Some(show_key) = keys::show_key_of_id(item) {
+            let rows = state.store.episode_rows(show_key).map_err(storage)?;
+            for row in rows.into_iter().take(max_episodes) {
+                push_row(row, &mut seen, &mut work);
+            }
+        }
+    }
+
+    if work.is_empty() {
+        return Ok(json!({ "message": "Nothing to download" }));
+    }
+    let setup = jobs::DownloadSetup {
+        data_dir: state.data_dir.clone(),
+        download_dir: state.download_dir(),
+        store: Arc::clone(&state.store),
+        http: state.http.clone(),
+        items: work,
+    };
+    let id = state.jobs.start(move |ctx| jobs::run_download(ctx, setup));
+    if id.is_empty() {
+        return Err(RpcFailure::failure("Could not start download job"));
+    }
+    Ok(json!({ "job": id }))
+}
+
+fn remove_download_action(state: &State, items: &[String]) -> Result<Value, RpcFailure> {
+    let root = jobs::download_root(&state.data_dir, state.download_dir().as_deref());
+    let mut flags = serde_json::Map::new();
+    let mut removed = 0usize;
+    for item in items {
+        if !item.starts_with(keys::EPISODE_PREFIX) {
+            continue;
+        }
+        let Some(row) = state.store.episode_by_key(item).map_err(storage)? else {
+            flags.insert(item.clone(), json!([]));
+            continue;
+        };
+        let Some(stored_path) = row
+            .downloaded_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+        else {
+            flags.insert(item.clone(), json!([]));
+            continue;
+        };
+        let path = PathBuf::from(stored_path);
+        if !jobs::is_inside_root(&root, &path) {
+            return Err(RpcFailure::failure("Refusing to remove a file outside the download folder"));
+        }
+        if path.is_file() {
+            std::fs::remove_file(&path).map_err(|error| {
+                RpcFailure::failure(format!("Cannot remove download: {error}"))
+            })?;
+        }
+        state
+            .store
+            .set_episode_downloaded(&row.key, None)
+            .map_err(storage)?;
+        removed += 1;
+        flags.insert(item.clone(), json!([]));
+    }
+    let message = if removed == 0 {
+        "No download to remove"
+    } else {
+        "Removed download"
+    };
+    Ok(json!({ "message": message, "flags": flags }))
+}
+
+fn refresh_all_action(state: &State) -> Result<Value, RpcFailure> {
+    let setup = jobs::RefreshSetup {
+        store: Arc::clone(&state.store),
+        refresher: Arc::clone(&state.refresher),
+        options: state.config.parse_options(),
+    };
+    let id = state.jobs.start(move |ctx| jobs::run_refresh(ctx, setup));
+    if id.is_empty() {
+        return Err(RpcFailure::failure("Could not start refresh job"));
+    }
+    Ok(json!({ "job": id }))
+}
+
+fn read_opml_source(state: &State, raw: &str) -> Result<String, RpcFailure> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let options = RequestOptions {
+            timeout: Duration::from_secs(10),
+            max_body: 4 * 1024 * 1024,
+            ..RequestOptions::default()
+        };
+        let response = state
+            .http
+            .get(trimmed, &options)
+            .map_err(|error| RpcFailure::failure(format!("Could not fetch OPML: {error}")))?;
+        if response.status != 200 {
+            return Err(RpcFailure::failure(format!(
+                "Could not fetch OPML: http status {}",
+                response.status
+            )));
+        }
+        Ok(String::from_utf8_lossy(&response.body).into_owned())
+    } else {
+        std::fs::read_to_string(trimmed)
+            .map_err(|error| RpcFailure::failure(format!("Cannot read OPML file: {error}")))
+    }
+}
+
+fn import_opml_action(state: &State, params: &Value) -> Result<Value, RpcFailure> {
+    let raw = params
+        .get("params")
+        .and_then(|value| value.get("url"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .ok_or_else(|| RpcFailure::invalid_params("OPML URL or path required"))?;
+    let text = read_opml_source(state, raw)?;
+    let feeds = jobs::parse_opml(&text);
+    if feeds.is_empty() {
+        return Err(RpcFailure::failure("No feeds found in OPML"));
+    }
+    let options = state.config.parse_options();
+    if feeds.len() <= 2 {
+        // A couple of feeds finish inside the call; a larger set is a job.
+        let mut ok = 0usize;
+        let mut failed = 0usize;
+        let mut flags = serde_json::Map::new();
+        for feed in &feeds {
+            match jobs::subscribe_one(
+                &state.store,
+                &state.refresher,
+                &options,
+                Duration::from_secs(6),
+                &feed.url,
+                &feed.title,
+            ) {
+                Ok(show_id) => {
+                    ok += 1;
+                    flags.insert(show_id, json!(["subscribed"]));
+                }
+                Err(_) => failed += 1,
+            }
+        }
+        let message = if failed == 0 {
+            format!("Imported {ok} podcast(s)")
+        } else {
+            format!("Imported {ok}, failed {failed}")
+        };
+        return Ok(json!({ "message": message, "flags": flags }));
+    }
+    let setup = jobs::ImportSetup {
+        store: Arc::clone(&state.store),
+        refresher: Arc::clone(&state.refresher),
+        options,
+        feeds,
+    };
+    let id = state.jobs.start(move |ctx| jobs::run_import(ctx, setup));
+    if id.is_empty() {
+        return Err(RpcFailure::failure("Could not start import job"));
+    }
+    Ok(json!({ "job": id }))
+}
+
+fn export_opml_action(state: &State) -> Result<Value, RpcFailure> {
+    let subs = state.store.subscriptions().map_err(storage)?;
+    let shows: Vec<(String, String)> = subs
+        .iter()
+        .map(|show| (show.title.clone(), show.feed_url.clone()))
+        .collect();
+    let doc = jobs::build_opml(&shows);
+    let dir = state.data_dir.join("exports");
+    std::fs::create_dir_all(&dir)
+        .map_err(|error| RpcFailure::failure(format!("Cannot create export folder: {error}")))?;
+    let path = dir.join("podcasts.opml");
+    std::fs::write(&path, doc)
+        .map_err(|error| RpcFailure::failure(format!("Cannot write OPML: {error}")))?;
+    let reveal = std::fs::canonicalize(&dir).unwrap_or(dir);
+    Ok(json!({ "reveal": reveal.to_string_lossy() }))
+}
+
 fn action(state: &State, params: &Value) -> Result<Value, RpcFailure> {
     let action = params
         .get("action")
@@ -1815,6 +2212,11 @@ fn action(state: &State, params: &Value) -> Result<Value, RpcFailure> {
         "subscribe" => subscribe_action(state, &items),
         "unsubscribe" => unsubscribe_action(state, &items),
         "add_feed" => add_feed_action(state, params),
+        "download" => download_action(state, &items),
+        "remove_download" => remove_download_action(state, &items),
+        "refresh_all" => refresh_all_action(state),
+        "import_opml" => import_opml_action(state, params),
+        "export_opml" => export_opml_action(state),
         other => Err(RpcFailure::invalid_params(format!(
             "Unknown action {other}"
         ))),
@@ -1837,9 +2239,40 @@ fn flags(state: &State, params: &Value) -> Result<Value, RpcFailure> {
                     json!([])
                 },
             );
+        } else if item.starts_with(keys::EPISODE_PREFIX) {
+            let downloaded = state
+                .store
+                .episode_by_key(&item)
+                .map_err(storage)?
+                .map(|row| episode_flags(&row))
+                .unwrap_or_default();
+            flags.insert(item, json!(downloaded));
         }
     }
     Ok(json!({ "flags": flags }))
+}
+
+fn job_id(params: &Value) -> Result<&str, RpcFailure> {
+    params
+        .get("job")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| RpcFailure::invalid_params("job needs an id"))
+}
+
+fn job_poll(state: &State, params: &Value) -> Result<Value, RpcFailure> {
+    state
+        .jobs
+        .poll(job_id(params)?)
+        .map_err(RpcFailure::failure)
+}
+
+fn job_cancel(state: &State, params: &Value) -> Result<Value, RpcFailure> {
+    state
+        .jobs
+        .cancel(job_id(params)?)
+        .map_err(RpcFailure::failure)?;
+    Ok(Value::Null)
 }
 
 /// Dispatch one request. `shutdown` is handled by the transport loop.
@@ -1860,6 +2293,8 @@ pub fn dispatch(runtime: &Mutex<Runtime>, method: &str, params: &Value) -> Resul
         "source.lyrics" => lyrics(&snapshot(runtime)?, params),
         "source.action" => action(&snapshot(runtime)?, params),
         "source.flags" => flags(&snapshot(runtime)?, params),
+        "source.job" => job_poll(&snapshot(runtime)?, params),
+        "source.cancel" => job_cancel(&snapshot(runtime)?, params),
         _ => Err(RpcFailure::method_not_found(method)),
     }
 }
@@ -2115,7 +2550,7 @@ mod tests {
         assert_eq!(page.as_object().unwrap().keys().collect::<Vec<_>>(), vec!["cursor", "entries"]);
         assert_eq!(page["cursor"], Value::Null);
         let entries = page["entries"].as_array().unwrap();
-        assert_eq!(entries.len(), 4);
+        assert_eq!(entries.len(), 5);
         assert_eq!(
             entries[0],
             json!({"node": {"id": "home", "title": "Home", "subtitle": "Top charts & subscriptions", "collection": false}})
@@ -2124,8 +2559,12 @@ mod tests {
             entries[1],
             json!({"node": {"id": "subs", "title": "Subscriptions", "subtitle": "Your saved shows", "collection": false}})
         );
-        assert_eq!(entries[2]["node"]["id"], "charts");
-        assert_eq!(entries[3]["node"]["id"], "categories");
+        assert_eq!(
+            entries[2],
+            json!({"node": {"id": "downloads", "title": "Downloads", "subtitle": "Downloaded episodes", "collection": false}})
+        );
+        assert_eq!(entries[3]["node"]["id"], "charts");
+        assert_eq!(entries[4]["node"]["id"], "categories");
     }
 
     #[test]
@@ -3455,5 +3894,351 @@ mod tests {
 
         let failed = dispatch(&runtime, "source.lyrics", &json!({})).unwrap_err();
         assert_eq!(failed.code, wire::INVALID_PARAMS);
+    }
+
+    // -----------------------------------------------------------------
+    // Downloads and OPML
+
+    fn wait_job(runtime: &Mutex<Runtime>, id: &str) -> Value {
+        for _ in 0..400 {
+            let state = dispatch(runtime, "source.job", &json!({"job": id})).unwrap();
+            if state.get("finished").and_then(Value::as_bool) == Some(true)
+                || state.get("error").is_some()
+            {
+                return state;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("job {id} did not end");
+    }
+
+    fn sync_key(runtime: &Mutex<Runtime>, feed_url: &str) -> String {
+        let page = dispatch(
+            runtime,
+            "source.sync",
+            &json!({"collection": keys::show_id(feed_url), "token": null, "cursor": null}),
+        )
+        .unwrap();
+        page["tracks"][0]["key"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn download_job_writes_a_file_sets_flags_and_open_reads_it_offline() {
+        let audio = TestServer::start(move |_| response_bytes("200 OK", &[], AUDIO));
+        let media_url = audio.url("/ep.mp3");
+        let xml = feed_with_media(&media_url, AUDIO.len() as u64, "");
+        let feed_server = TestServer::start(move |_| response("200 OK", &[], &xml));
+        let feed_url = feed_server.url("/feed.xml");
+        let dir = TempDir::new();
+        subscribe_raw(&dir.0, &feed_url, "Test Show");
+        let runtime = ready(&dir.0, json!(["flags"]), json!({}));
+        let key = sync_key(&runtime, &feed_url);
+        let show_id = keys::show_id(&feed_url);
+
+        // Before download: every episode key is answered, with no flags.
+        let before = dispatch(
+            &runtime,
+            "source.flags",
+            &json!({"items": [key, show_id]}),
+        )
+        .unwrap();
+        assert_eq!(before["flags"][&key], json!([]));
+        assert_eq!(before["flags"][&show_id], json!(["subscribed"]));
+
+        let started = dispatch(
+            &runtime,
+            "source.action",
+            &json!({"action": "download", "items": [key]}),
+        )
+        .unwrap();
+        let job = started["job"].as_str().unwrap().to_string();
+        let done = wait_job(&runtime, &job);
+        assert_eq!(done["finished"], true, "{done}");
+        assert_eq!(done["done"], 1);
+        assert_eq!(done["total"], 1);
+        assert!(done["message"].as_str().unwrap().contains("Downloaded 1"));
+
+        let expected = dir
+            .0
+            .join("downloads")
+            .join(keys::show_key(&feed_url))
+            .join(jobs::download_file_name(&key, &media_url));
+        assert!(expected.is_file(), "missing {expected:?}");
+
+        let after = dispatch(&runtime, "source.flags", &json!({"items": [key]})).unwrap();
+        assert_eq!(after["flags"][&key], json!(["downloaded"]));
+
+        // Downloads root lists the episode with the downloaded flag.
+        let roots = dispatch(&runtime, "source.browse", &json!({"node": null})).unwrap();
+        assert!(
+            roots["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["node"]["id"] == "downloads")
+        );
+        let downloads = dispatch(
+            &runtime,
+            "source.browse",
+            &json!({"node": "downloads"}),
+        )
+        .unwrap();
+        assert_eq!(downloads["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(downloads["entries"][0]["track"]["key"], key.as_str());
+        assert_eq!(downloads["entries"][0]["track"]["flags"], json!(["downloaded"]));
+
+        // The network is gone: open still plays the local file.
+        drop(feed_server);
+        drop(audio);
+        let opened = dispatch(&runtime, "source.open", &json!({"key": key})).unwrap();
+        assert_eq!(opened["hint"], "mp3");
+        assert_eq!(opened["length"], AUDIO.len() as u64);
+        assert_eq!(opened["seekable"], true);
+        let stream = opened["stream"].as_str().unwrap();
+        let data = dispatch(
+            &runtime,
+            "source.read",
+            &json!({"stream": stream, "offset": 4, "len": 4}),
+        )
+        .unwrap();
+        assert_eq!(data["data"], wire::base64_encode(b"efgh"));
+        dispatch(&runtime, "source.close", &json!({"stream": stream})).unwrap();
+
+        // Remove Download deletes the file and clears the flag.
+        let removed = dispatch(
+            &runtime,
+            "source.action",
+            &json!({"action": "remove_download", "items": [key]}),
+        )
+        .unwrap();
+        assert_eq!(removed["flags"][&key], json!([]));
+        assert!(!expected.exists());
+        let after_remove = dispatch(&runtime, "source.flags", &json!({"items": [key]})).unwrap();
+        assert_eq!(after_remove["flags"][&key], json!([]));
+        let empty = dispatch(
+            &runtime,
+            "source.browse",
+            &json!({"node": "downloads"}),
+        )
+        .unwrap();
+        assert_eq!(empty["entries"], json!([]));
+    }
+
+    #[test]
+    fn download_uses_the_download_dir_setting_without_a_show_subfolder() {
+        let media = TestServer::start(move |_| response_bytes("200 OK", &[], AUDIO));
+        let media_url = media.url("/ep.mp3");
+        let xml = feed_with_media(&media_url, AUDIO.len() as u64, "");
+        let feed_server = TestServer::start(move |_| response("200 OK", &[], &xml));
+        let feed_url = feed_server.url("/feed.xml");
+        let dir = TempDir::new();
+        let custom = dir.0.join("my-downloads");
+        subscribe_raw(&dir.0, &feed_url, "Test Show");
+        let runtime = ready(
+            &dir.0,
+            json!(["flags"]),
+            json!({"download_dir": custom.to_string_lossy()}),
+        );
+        let key = sync_key(&runtime, &feed_url);
+        let started = dispatch(
+            &runtime,
+            "source.action",
+            &json!({"action": "download", "items": [key]}),
+        )
+        .unwrap();
+        let job = started["job"].as_str().unwrap().to_string();
+        let done = wait_job(&runtime, &job);
+        assert_eq!(done["finished"], true, "{done}");
+        let expected = custom.join(jobs::download_file_name(&key, &media_url));
+        assert!(expected.is_file(), "missing {expected:?}");
+        // No show subfolder when download_dir is set.
+        assert!(!custom.join(keys::show_key(&feed_url)).exists());
+    }
+
+    #[test]
+    fn cancel_download_job_answers_error_and_removes_the_temp_file() {
+        let media = TestServer::start(|_| {
+            std::thread::sleep(Duration::from_millis(600));
+            response_bytes("200 OK", &[], b"abc")
+        });
+        let media_url = media.url("/ep.mp3");
+        let xml = feed_with_media(&media_url, 3, "");
+        let feed_server = TestServer::start(move |_| response("200 OK", &[], &xml));
+        let feed_url = feed_server.url("/feed.xml");
+        let dir = TempDir::new();
+        subscribe_raw(&dir.0, &feed_url, "Test Show");
+        let runtime = ready(&dir.0, json!(["flags"]), json!({}));
+        let key = sync_key(&runtime, &feed_url);
+
+        let started = dispatch(
+            &runtime,
+            "source.action",
+            &json!({"action": "download", "items": [key]}),
+        )
+        .unwrap();
+        let job = started["job"].as_str().unwrap().to_string();
+        std::thread::sleep(Duration::from_millis(80));
+        let cancelled = dispatch(&runtime, "source.cancel", &json!({"job": job})).unwrap();
+        assert_eq!(cancelled, Value::Null);
+        let state = dispatch(&runtime, "source.job", &json!({"job": job})).unwrap();
+        assert!(state["error"].as_str().unwrap().contains("Cancelled"));
+
+        // Let the worker wake up and clean its temp file.
+        std::thread::sleep(Duration::from_millis(900));
+        let folder = dir.0.join("downloads").join(keys::show_key(&feed_url));
+        let leftover: Vec<String> = std::fs::read_dir(&folder)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .filter(|name| name.starts_with(".tmp-"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(leftover.is_empty(), "leftover temps: {leftover:?}");
+    }
+
+    #[test]
+    fn remove_download_refuses_paths_outside_the_download_root() {
+        let xml = feed_with_media("https://cdn.example/1.mp3", 16, "");
+        let feed_server = TestServer::start(move |_| response("200 OK", &[], &xml));
+        let feed_url = feed_server.url("/feed.xml");
+        let dir = TempDir::new();
+        subscribe_raw(&dir.0, &feed_url, "Test Show");
+        let runtime = ready(&dir.0, json!(["flags"]), json!({}));
+        let key = sync_key(&runtime, &feed_url);
+
+        let outside = dir.0.join("outside.mp3");
+        std::fs::write(&outside, b"data").unwrap();
+        let store = Store::open(&dir.0).unwrap();
+        store
+            .set_episode_downloaded(&key, Some(&outside.to_string_lossy()))
+            .unwrap();
+        let failed = dispatch(
+            &runtime,
+            "source.action",
+            &json!({"action": "remove_download", "items": [key]}),
+        )
+        .unwrap_err();
+        assert!(failed.message.contains("outside the download folder"), "{}", failed.message);
+        assert!(outside.is_file(), "the outside file must stay");
+    }
+
+    #[test]
+    fn export_and_import_opml_round_trip() {
+        let xml = FEED_XML.to_string();
+        let feed_server = TestServer::start(move |_| response("200 OK", &[], &xml));
+        let feed_url = feed_server.url("/feed.xml");
+        let dir = TempDir::new();
+        subscribe_raw(&dir.0, &feed_url, "Test Show");
+        let runtime = ready(&dir.0, json!([]), json!({}));
+
+        let exported = dispatch(
+            &runtime,
+            "source.action",
+            &json!({"action": "export_opml", "items": []}),
+        )
+        .unwrap();
+        // Reveal-only answer, with no toast message.
+        assert!(exported.get("message").is_none());
+        let reveal = exported["reveal"].as_str().unwrap();
+        let path = std::path::Path::new(reveal).join("podcasts.opml");
+        assert!(path.is_file(), "missing {path:?}");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let parsed = jobs::parse_opml(&text);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].url, feed_url);
+
+        // Fresh profile: import the exported file by path.
+        let fresh = TempDir::new();
+        let runtime = ready(&fresh.0, json!([]), json!({}));
+        let imported = dispatch(
+            &runtime,
+            "source.action",
+            &json!({
+                "action": "import_opml",
+                "items": [],
+                "params": {"url": path.to_string_lossy()}
+            }),
+        )
+        .unwrap();
+        assert_eq!(imported["message"], "Imported 1 podcast(s)");
+        let subs = dispatch(&runtime, "source.browse", &json!({"node": "subs"})).unwrap();
+        assert_eq!(subs["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(subs["entries"][0]["node"]["title"], "Test Show");
+    }
+
+    #[test]
+    fn import_opml_with_more_than_two_feeds_runs_as_a_job() {
+        let xml = FEED_XML.to_string();
+        let feed_server = TestServer::start(move |_| response("200 OK", &[], &xml));
+        let opml = format!(
+            r#"<opml version="2.0"><body>
+                <outline text="One" xmlUrl="{}"/>
+                <outline text="Two" xmlUrl="{}"/>
+                <outline text="Three" xmlUrl="{}"/>
+            </body></opml>"#,
+            feed_server.url("/1.xml"),
+            feed_server.url("/2.xml"),
+            feed_server.url("/3.xml")
+        );
+        let dir = TempDir::new();
+        let opml_path = dir.0.join("feeds.opml");
+        std::fs::write(&opml_path, opml).unwrap();
+        let runtime = ready(&dir.0, json!(["flags"]), json!({}));
+        let started = dispatch(
+            &runtime,
+            "source.action",
+            &json!({
+                "action": "import_opml",
+                "items": [],
+                "params": {"url": opml_path.to_string_lossy()}
+            }),
+        )
+        .unwrap();
+        let job = started["job"].as_str().unwrap().to_string();
+        let done = wait_job(&runtime, &job);
+        assert_eq!(done["finished"], true, "{done}");
+        assert_eq!(done["total"], 3);
+        assert_eq!(done["done"], 3);
+        assert!(done["message"].as_str().unwrap().contains("Imported 3"));
+        let subs = dispatch(&runtime, "source.browse", &json!({"node": "subs"})).unwrap();
+        assert_eq!(subs["entries"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn refresh_all_job_refreshes_every_subscription() {
+        let xml = FEED_XML.to_string();
+        let feed_server = TestServer::start(move |_| response("200 OK", &[], &xml));
+        let feed_url = feed_server.url("/feed.xml");
+        let dir = TempDir::new();
+        subscribe_raw(&dir.0, &feed_url, "Test Show");
+        let runtime = ready(&dir.0, json!([]), json!({}));
+        let started = dispatch(
+            &runtime,
+            "source.action",
+            &json!({"action": "refresh_all", "items": []}),
+        )
+        .unwrap();
+        let job = started["job"].as_str().unwrap().to_string();
+        let done = wait_job(&runtime, &job);
+        assert_eq!(done["finished"], true, "{done}");
+        assert_eq!(done["total"], 1);
+        assert_eq!(
+            done["message"],
+            "Refreshed 1 podcasts: 1 changed, 0 failed"
+        );
+    }
+
+    #[test]
+    fn unknown_job_and_cancel_ids_are_errors() {
+        let dir = TempDir::new();
+        let runtime = ready(&dir.0, json!([]), json!({}));
+        let poll = dispatch(&runtime, "source.job", &json!({"job": "nope"})).unwrap_err();
+        assert!(poll.message.contains("Unknown job"));
+        let cancel = dispatch(&runtime, "source.cancel", &json!({"job": "nope"})).unwrap_err();
+        assert!(cancel.message.contains("Unknown job"));
+        let missing = dispatch(&runtime, "source.job", &json!({})).unwrap_err();
+        assert_eq!(missing.code, wire::INVALID_PARAMS);
     }
 }

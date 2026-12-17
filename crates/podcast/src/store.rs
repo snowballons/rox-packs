@@ -717,6 +717,27 @@ impl Store {
         Ok(episodes)
     }
 
+    /// Episode rows that have a downloaded file path, newest first.
+    pub fn downloaded_episodes(&self) -> Result<Vec<EpisodeRow>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT key, title, artist, album, genre, published, year, season,
+                    episode_no, duration_ms, codec, bitrate_kbps, enclosure_url,
+                    length, page_url, art_url, chapters, summary, downloaded_path,
+                    show_key, guid, chapters_url
+             FROM episodes
+             WHERE downloaded_path IS NOT NULL AND downloaded_path <> ''
+             ORDER BY published_at IS NULL, published_at DESC,
+                      COALESCE(sort_order, 0) ASC, key ASC",
+        )?;
+        let rows = stmt.query_map([], map_episode_row)?;
+        let mut episodes = Vec::new();
+        for row in rows {
+            episodes.push(row?);
+        }
+        Ok(episodes)
+    }
+
     /// One episode row by its key.
     pub fn episode_by_key(&self, key: &str) -> Result<Option<EpisodeRow>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
@@ -740,6 +761,16 @@ impl Store {
         conn.execute(
             "UPDATE episodes SET length = ?1 WHERE key = ?2",
             rusqlite::params![length, key],
+        )?;
+        Ok(())
+    }
+
+    /// Set or clear the downloaded file path of an episode.
+    pub fn set_episode_downloaded(&self, key: &str, path: Option<&str>) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "UPDATE episodes SET downloaded_path = ?1 WHERE key = ?2",
+            rusqlite::params![path, key],
         )?;
         Ok(())
     }

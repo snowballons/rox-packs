@@ -4,6 +4,7 @@ pub mod directory;
 pub mod feed;
 pub mod handlers;
 pub mod http;
+pub mod jobs;
 pub mod keys;
 pub mod refresh;
 pub mod store;

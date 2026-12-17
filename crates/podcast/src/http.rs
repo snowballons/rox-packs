@@ -117,6 +117,15 @@ impl Default for RequestOptions {
     }
 }
 
+/// Why a streaming download stopped. `Io` is a local write problem
+/// (disk full, permission), separate from a network failure.
+#[derive(Debug)]
+pub enum DownloadError {
+    Http(HttpError),
+    Io(std::io::Error),
+    Cancelled,
+}
+
 /// A bounded range read for audio streams: at most `want` bytes.
 #[derive(Debug, Clone)]
 pub struct RangeResponse {
@@ -258,6 +267,61 @@ impl HttpClient {
             content_length,
             body,
         })
+    }
+
+    /// Stream a GET body to `writer` in 64 KiB chunks, without holding the
+    /// whole file in memory. `progress` gets the running byte count. The
+    /// cancel check runs between chunks. `timeout` limits connecting and
+    /// each read, not the whole transfer.
+    pub fn get_to_writer(
+        &self,
+        url: &str,
+        timeout: Duration,
+        writer: &mut dyn std::io::Write,
+        progress: &mut dyn FnMut(u64),
+        cancelled: &dyn Fn() -> bool,
+    ) -> std::result::Result<u64, DownloadError> {
+        use std::io::Read as _;
+
+        check_http_url(url).map_err(DownloadError::Http)?;
+        let request = self
+            .agent
+            .get(url.trim())
+            .config()
+            .timeout_global(None)
+            .timeout_per_call(Some(timeout))
+            .timeout_per_read(Some(timeout))
+            .build();
+        let response = request.call().map_err(|error| DownloadError::Http(describe_error(error)))?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            return Err(DownloadError::Http(HttpError::new(format!(
+                "http status: {status}"
+            ))));
+        }
+        let mut reader = response.into_body().into_reader();
+        let mut buffer = [0u8; 64 * 1024];
+        let mut total = 0u64;
+        loop {
+            if cancelled() {
+                return Err(DownloadError::Cancelled);
+            }
+            let count = reader
+                .read(&mut buffer)
+                .map_err(|_| DownloadError::Http(HttpError::new("network error")))?;
+            if count == 0 {
+                break;
+            }
+            writer
+                .write_all(&buffer[..count])
+                .map_err(DownloadError::Io)?;
+            total += count as u64;
+            progress(total);
+        }
+        if cancelled() {
+            return Err(DownloadError::Cancelled);
+        }
+        Ok(total)
     }
 
     pub fn head(&self, url: &str, timeout: Duration) -> Result<HttpResponse> {

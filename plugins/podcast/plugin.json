@@ -53,6 +53,44 @@
             },
             "required": ["url"]
           }
+        },
+        {
+          "id": "download",
+          "label": "Download",
+          "on": ["track", "node"],
+          "when": "!downloaded"
+        },
+        {
+          "id": "remove_download",
+          "label": "Remove Download",
+          "on": ["track"],
+          "when": "downloaded"
+        },
+        {
+          "id": "refresh_all",
+          "label": "Refresh All Podcasts",
+          "on": ["source"]
+        },
+        {
+          "id": "import_opml",
+          "label": "Import OPML",
+          "on": ["source"],
+          "params": {
+            "type": "object",
+            "properties": {
+              "url": {
+                "type": "string",
+                "title": "OPML URL or Path",
+                "description": "Link or local path to an OPML file"
+              }
+            },
+            "required": ["url"]
+          }
+        },
+        {
+          "id": "export_opml",
+          "label": "Export OPML",
+          "on": ["source"]
         }
       ]
     }
@@ -80,6 +118,12 @@
         "title": "Include Trailers",
         "description": "Show trailer episodes in show listings",
         "default": false
+      },
+      "download_dir": {
+        "type": "string",
+        "title": "Download Folder",
+        "description": "Folder for downloaded episodes. Leave empty to use the plugin data folder. Files stay on disk until Remove Download.",
+        "default": ""
       }
     }
   }

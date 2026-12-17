@@ -7,6 +7,9 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::fs::File;
+use std::io::{Read as _, Seek as _, SeekFrom};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -197,9 +200,15 @@ pub fn chapters_to_json(chapters: &[Chapter]) -> String {
     serde_json::to_string(&items).unwrap_or_else(|_| "[]".to_string())
 }
 
+/// Where a stream's bytes come from: an enclosure URL or a downloaded file.
+enum StreamSource {
+    Http(String),
+    File(PathBuf),
+}
+
 /// One open audio stream.
 pub struct StreamInstance {
-    url: String,
+    source: StreamSource,
     length: Option<u64>,
     seekable: bool,
     chapters: Vec<Chapter>,
@@ -218,7 +227,7 @@ impl fmt::Debug for StreamInstance {
 impl StreamInstance {
     pub fn new(url: String, length: Option<u64>, seekable: bool, chapters: Vec<Chapter>) -> Self {
         Self {
-            url,
+            source: StreamSource::Http(url),
             length,
             seekable,
             chapters,
@@ -226,8 +235,22 @@ impl StreamInstance {
         }
     }
 
+    /// A downloaded local file, always seekable.
+    pub fn file(path: PathBuf, length: Option<u64>, chapters: Vec<Chapter>) -> Self {
+        Self {
+            source: StreamSource::File(path),
+            length,
+            seekable: true,
+            chapters,
+            read_lock: Mutex::new(()),
+        }
+    }
+
     pub fn url(&self) -> &str {
-        &self.url
+        match &self.source {
+            StreamSource::Http(url) => url,
+            StreamSource::File(_) => "",
+        }
     }
 
     pub fn length(&self) -> Option<u64> {
@@ -263,13 +286,36 @@ impl StreamInstance {
                 return Ok(Vec::new());
             }
         }
+
+        if let StreamSource::File(path) = &self.source {
+            let mut file = File::open(path)
+                .map_err(|error| StreamError::new(format!("File read error: {error}")))?;
+            file.seek(SeekFrom::Start(offset))
+                .map_err(|error| StreamError::new(format!("File read error: {error}")))?;
+            let mut body = vec![0u8; want];
+            let mut filled = 0usize;
+            while filled < want {
+                match file.read(&mut body[filled..]) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(error) => {
+                        return Err(StreamError::new(format!("File read error: {error}")));
+                    }
+                }
+            }
+            body.truncate(filled);
+            return Ok(body);
+        }
+        let StreamSource::Http(url) = &self.source else {
+            return Ok(Vec::new());
+        };
         let end = offset.saturating_add(want as u64 - 1);
 
         // One retry on a network error; an HTTP answer that cannot continue
         // returns an error at once so the host can reopen.
         let mut last_error = String::new();
         for _ in 0..2 {
-            match http.get_range(&self.url, offset, end, want, READ_TIMEOUT) {
+            match http.get_range(url, offset, end, want, READ_TIMEOUT) {
                 Ok(response) => return interpret(response, offset, want).map_err(StreamError::new),
                 Err(error) => last_error = error.0,
             }
