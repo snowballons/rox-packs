@@ -903,63 +903,84 @@ fn open(state: &State, params: &Value) -> Result<Value, RpcFailure> {
         }
     };
 
-    // Probe the enclosure. A dead URL or 401/403/404 refreshes the feed once,
-    // then the probe runs again on the stored URL.
-    let probe = match stream::probe(&state.http, &url) {
-        stream::ProbeOutcome::Ready(probe) => probe,
-        stream::ProbeOutcome::Fatal(message) => return Err(RpcFailure::failure(message)),
-        stream::ProbeOutcome::Retry(first_error) => {
-            let feed_url = state
-                .store
-                .feed_url_for_key(&row.show_key)
-                .map_err(storage)?
-                .ok_or_else(|| {
-                    RpcFailure::failure(format!(
-                        "Feed URL for show:{} is not stored; the plugin database may have been reset",
-                        row.show_key
-                    ))
-                })?;
-            let options = state.config.parse_options();
-            state
-                .refresher
-                .refresh(
-                    &state.store,
-                    &feed_url,
-                    true,
-                    OPEN_REFRESH_TIMEOUT,
-                    &options,
-                )
-                .map_err(|error| {
-                    RpcFailure::failure(format!(
-                        "{first_error}; feed refresh failed: {}",
-                        error.0
-                    ))
-                })?;
-            row = state
-                .store
-                .episode_by_key(key)
-                .map_err(storage)?
-                .ok_or_else(|| {
-                    RpcFailure::failure(format!("Episode {key} is no longer in the feed"))
-                })?;
-            url = match row.enclosure_url.as_deref().map(str::trim) {
-                Some(url) if !url.is_empty() => url.to_string(),
-                _ => {
-                    return Err(RpcFailure::failure(format!(
-                        "Episode has no audio URL: {key}"
-                    )));
-                }
-            };
+    // Fetch Podcast 2.0 chapter JSON beside the range probe, inside its 4 s
+    // budget. A failed fetch still opens the audio.
+    let chapter_url = row
+        .chapters_url
+        .clone()
+        .filter(|url| http::check_http_url(url).is_ok())
+        .filter(|_| stream::chapters_from_json(row.chapters.as_deref()).is_empty());
+    let (probe_result, fetched_chapters) = std::thread::scope(|scope| {
+        let chapter_handle = if state.features.has("chapters") {
+            chapter_url.map(|target| {
+                scope.spawn(move || fetch_podcast_chapters(&state.http, &target))
+            })
+        } else {
+            None
+        };
+
+        // Probe the enclosure. A dead URL or 401/403/404 refreshes the feed
+        // once, then the probe runs again on the stored URL.
+        let probe_result = (|| -> Result<stream::Probe, RpcFailure> {
             match stream::probe(&state.http, &url) {
-                stream::ProbeOutcome::Ready(probe) => probe,
-                stream::ProbeOutcome::Retry(message) | stream::ProbeOutcome::Fatal(message) => {
-                    return Err(RpcFailure::failure(format!(
-                        "Audio URL failed after feed refresh: {message}"
-                    )));
+                stream::ProbeOutcome::Ready(probe) => Ok(probe),
+                stream::ProbeOutcome::Fatal(message) => Err(RpcFailure::failure(message)),
+                stream::ProbeOutcome::Retry(first_error) => {
+                    let feed_url = state
+                        .store
+                        .feed_url_for_key(&row.show_key)
+                        .map_err(storage)?
+                        .ok_or_else(|| {
+                            RpcFailure::failure(format!(
+                                "Feed URL for show:{} is not stored; the plugin database may have been reset",
+                                row.show_key
+                            ))
+                        })?;
+                    let options = state.config.parse_options();
+                    state
+                        .refresher
+                        .refresh(
+                            &state.store,
+                            &feed_url,
+                            true,
+                            OPEN_REFRESH_TIMEOUT,
+                            &options,
+                        )
+                        .map_err(|error| {
+                            RpcFailure::failure(format!(
+                                "{first_error}; feed refresh failed: {}",
+                                error.0
+                            ))
+                        })?;
+                    row = state
+                        .store
+                        .episode_by_key(key)
+                        .map_err(storage)?
+                        .ok_or_else(|| {
+                            RpcFailure::failure(format!("Episode {key} is no longer in the feed"))
+                        })?;
+                    url = match row.enclosure_url.as_deref().map(str::trim) {
+                        Some(url) if !url.is_empty() => url.to_string(),
+                        _ => {
+                            return Err(RpcFailure::failure(format!(
+                                "Episode has no audio URL: {key}"
+                            )));
+                        }
+                    };
+                    match stream::probe(&state.http, &url) {
+                        stream::ProbeOutcome::Ready(probe) => Ok(probe),
+                        stream::ProbeOutcome::Retry(message)
+                        | stream::ProbeOutcome::Fatal(message) => Err(RpcFailure::failure(format!(
+                            "Audio URL failed after feed refresh: {message}"
+                        ))),
+                    }
                 }
             }
-        }
-    };
+        })();
+        let fetched = chapter_handle.and_then(|handle| handle.join().ok()).flatten();
+        (probe_result, fetched)
+    });
+    let probe = probe_result?;
 
     let stored_length = row.length.filter(|len| *len > 0).map(|len| len as u64);
     let length = stored_length.or(probe.length);
@@ -970,7 +991,16 @@ fn open(state: &State, params: &Value) -> Result<Value, RpcFailure> {
         // Keep the learned size for the next open.
         let _ = state.store.set_episode_length(key, probe_length as i64);
     }
-    let chapters = stream::chapters_from_json(row.chapters.as_deref());
+    let mut chapters = stream::chapters_from_json(row.chapters.as_deref());
+    if chapters.is_empty()
+        && let Some(fetched) = fetched_chapters
+        && !fetched.is_empty()
+    {
+        let _ = state
+            .store
+            .set_episode_chapters(key, &stream::chapters_to_json(&fetched));
+        chapters = fetched;
+    }
     let instance = stream::StreamInstance::new(
         url.clone(),
         length,
@@ -1007,6 +1037,24 @@ fn open(state: &State, params: &Value) -> Result<Value, RpcFailure> {
         result["chapters"] = Value::Array(list);
     }
     Ok(result)
+}
+
+const CHAPTERS_TIMEOUT: Duration = Duration::from_secs(4);
+const CHAPTERS_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+/// Fetch and parse a Podcasting 2.0 chapter JSON URL. `None` on any failure.
+fn fetch_podcast_chapters(http: &HttpClient, url: &str) -> Option<Vec<feed::Chapter>> {
+    let options = RequestOptions {
+        timeout: CHAPTERS_TIMEOUT,
+        max_body: CHAPTERS_MAX_BYTES,
+        ..RequestOptions::default()
+    };
+    let response = http.get(url, &options).ok()?;
+    if response.status != 200 {
+        return None;
+    }
+    let body = String::from_utf8_lossy(&response.body);
+    Some(stream::chapters_from_podcast_json(&body))
 }
 
 fn read(state: &State, params: &Value) -> Result<Value, RpcFailure> {
@@ -2568,6 +2616,44 @@ mod tests {
         );
         // A blank chapter title is dropped, not sent as an empty title.
         assert_eq!(opened["chapters"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn open_fetches_podcast_chapter_json_once_and_caches_it() {
+        let chapters = r#"{"version":"1.2.0","chapters":[
+            {"startTime":0,"title":"Start"},
+            {"startTime":12.5,"title":"Middle"},
+            {"startTime":20,"title":""}
+        ]}"#;
+        let chapter_server = TestServer::start(move |_| response("200 OK", &[], chapters));
+        let chapter_url = chapter_server.url("/ep.chapters.json");
+        let audio = range_audio_server(AUDIO.to_vec());
+        let media_url = audio.url("/ep.mp3");
+        let extra = format!(
+            "<podcast:chapters url=\"{chapter_url}\" type=\"application/json+chapters\"/>"
+        );
+        let xml = feed_with_media(&media_url, AUDIO.len() as u64, &extra);
+        let feed_server = TestServer::start(move |_| response("200 OK", &[], &xml));
+        let feed_url = feed_server.url("/feed.xml");
+        let dir = TempDir::new();
+        subscribe_raw(&dir.0, &feed_url, "Test Show");
+        let runtime = ready(&dir.0, json!(["chapters"]), json!({}));
+
+        let opened = open_track(&runtime, &feed_url);
+        assert_eq!(
+            opened["chapters"],
+            json!([
+                {"start_ms": 0, "title": "Start"},
+                {"start_ms": 12500, "title": "Middle"}
+            ])
+        );
+        assert_eq!(chapter_server.requests(), 1);
+
+        // The parsed list is cached on the row: the next open does not refetch.
+        dispatch(&runtime, "source.close", &json!({"stream": "s1"})).unwrap();
+        let again = open_track(&runtime, &feed_url);
+        assert_eq!(again["chapters"], opened["chapters"]);
+        assert_eq!(chapter_server.requests(), 1);
     }
 
     #[test]

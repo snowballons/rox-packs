@@ -143,6 +143,60 @@ pub fn chapters_from_json(raw: Option<&str>) -> Vec<Chapter> {
     chapters
 }
 
+/// Parse a Podcasting 2.0 chapter JSON document: `{"chapters": [{"startTime":
+/// seconds, "title": "..."}]}`. Empty titles are dropped, entries are sorted
+/// by start time, and the list is capped.
+pub fn chapters_from_podcast_json(body: &str) -> Vec<Chapter> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let Some(items) = value.get("chapters").and_then(|chapters| chapters.as_array()) else {
+        return Vec::new();
+    };
+    let mut chapters = Vec::new();
+    for item in items {
+        let title = item
+            .get("title")
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if title.is_empty() {
+            continue;
+        }
+        let seconds = match item.get("startTime") {
+            Some(value) if value.is_number() => value.as_f64().unwrap_or(0.0),
+            Some(value) => value
+                .as_str()
+                .and_then(|text| text.trim().parse::<f64>().ok())
+                .unwrap_or(0.0),
+            None => 0.0,
+        };
+        let start_ms = if seconds.is_finite() {
+            (seconds * 1000.0).round().max(0.0) as i64
+        } else {
+            0
+        };
+        chapters.push(Chapter {
+            start_ms,
+            title: title.to_string(),
+        });
+    }
+    chapters.sort_by_key(|chapter| chapter.start_ms);
+    chapters.truncate(MAX_CHAPTERS);
+    chapters
+}
+
+/// Chapter list as the JSON stored in the episode row.
+pub fn chapters_to_json(chapters: &[Chapter]) -> String {
+    let items: Vec<serde_json::Value> = chapters
+        .iter()
+        .map(|chapter| {
+            serde_json::json!({"start_ms": chapter.start_ms, "title": chapter.title})
+        })
+        .collect();
+    serde_json::to_string(&items).unwrap_or_else(|_| "[]".to_string())
+}
+
 /// One open audio stream.
 pub struct StreamInstance {
     url: String,
@@ -300,6 +354,25 @@ mod tests {
         assert_eq!(hint_for_url("https://cdn.example/a.wav"), "wav");
         assert_eq!(hint_for_url("https://cdn.example/stream"), "");
         assert_eq!(hint_for_url("https://cdn.example/a.mp3x"), "");
+    }
+
+    #[test]
+    fn podcast_json_chapters_parse_sort_and_drop_blanks() {
+        let body = r#"{"version":"1.2.0","chapters":[
+            {"startTime":30.5,"title":" Body "},
+            {"startTime":"0.25","title":"Intro"},
+            {"startTime":5,"title":""},
+            {"startTime":10,"title":"   "}
+        ]}"#;
+        assert_eq!(
+            chapters_from_podcast_json(body),
+            vec![
+                Chapter { start_ms: 250, title: "Intro".into() },
+                Chapter { start_ms: 30_500, title: "Body".into() }
+            ]
+        );
+        assert!(chapters_from_podcast_json("not json").is_empty());
+        assert!(chapters_from_podcast_json("{\"chapters\": 4}").is_empty());
     }
 
     #[test]

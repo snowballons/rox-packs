@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use crate::feed::ParsedFeed;
 
 pub const DB_FILE: &str = "podcasts.db";
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 /// Folded text for case-insensitive search.
 pub fn fold_text(text: &str) -> String {
@@ -248,9 +248,9 @@ impl Store {
                      published_at, year, season, episode_no, duration_ms, codec,
                      bitrate_kbps, enclosure_url, length, page_url, art_url, chapters,
                      summary, sort_order, updated_at, title_folded, artist_folded,
-                     album_folded)
+                     album_folded, chapters_url)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                         ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)
+                         ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)
                  ON CONFLICT(key) DO UPDATE SET
                      show_key = excluded.show_key,
                      guid = excluded.guid,
@@ -270,7 +270,14 @@ impl Store {
                      length = excluded.length,
                      page_url = excluded.page_url,
                      art_url = excluded.art_url,
-                     chapters = excluded.chapters,
+                     chapters = CASE
+                         WHEN excluded.chapters <> '[]' THEN excluded.chapters
+                         WHEN episodes.chapters_url IS NOT NULL
+                              AND episodes.chapters_url = excluded.chapters_url
+                             THEN episodes.chapters
+                         ELSE '[]'
+                     END,
+                     chapters_url = excluded.chapters_url,
                      summary = excluded.summary,
                      sort_order = excluded.sort_order,
                      updated_at = excluded.updated_at,
@@ -313,7 +320,8 @@ impl Store {
                     now,
                     fold_text(&ep.title),
                     fold_text(artist),
-                    fold_text(&feed.title)
+                    fold_text(&feed.title),
+                    ep.chapters_url
                 ])?;
             }
         }
@@ -648,7 +656,7 @@ impl Store {
             "SELECT key, title, artist, album, genre, published, year, season,
                     episode_no, duration_ms, codec, bitrate_kbps, enclosure_url,
                     length, page_url, art_url, chapters, summary, downloaded_path,
-                    show_key, guid
+                    show_key, guid, chapters_url
              FROM episodes WHERE show_key = ?1
              ORDER BY COALESCE(sort_order, 0) ASC, key ASC",
         )?;
@@ -676,7 +684,7 @@ impl Store {
             "SELECT key, title, artist, album, genre, published, year, season,
                     episode_no, duration_ms, codec, bitrate_kbps, enclosure_url,
                     length, page_url, art_url, chapters, summary, downloaded_path,
-                    show_key, guid
+                    show_key, guid, chapters_url
              FROM episodes WHERE ",
         );
         for index in 0..terms.len() {
@@ -714,10 +722,10 @@ impl Store {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let row = conn
             .query_row(
-                "SELECT key, title, artist, album, genre, published, year, season,
-                        episode_no, duration_ms, codec, bitrate_kbps, enclosure_url,
-                        length, page_url, art_url, chapters, summary, downloaded_path,
-                        show_key, guid
+                            "SELECT key, title, artist, album, genre, published, year, season,
+                    episode_no, duration_ms, codec, bitrate_kbps, enclosure_url,
+                    length, page_url, art_url, chapters, summary, downloaded_path,
+                    show_key, guid, chapters_url
                  FROM episodes WHERE key = ?1",
                 [key],
                 map_episode_row,
@@ -732,6 +740,16 @@ impl Store {
         conn.execute(
             "UPDATE episodes SET length = ?1 WHERE key = ?2",
             rusqlite::params![length, key],
+        )?;
+        Ok(())
+    }
+
+    /// Store the parsed Podcast 2.0 chapters JSON for an episode.
+    pub fn set_episode_chapters(&self, key: &str, chapters_json: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "UPDATE episodes SET chapters = ?1 WHERE key = ?2",
+            rusqlite::params![chapters_json, key],
         )?;
         Ok(())
     }
@@ -789,6 +807,7 @@ fn map_episode_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EpisodeRow> {
         downloaded_path: row.get(18)?,
         show_key: row.get(19)?,
         guid: row.get(20)?,
+        chapters_url: row.get(21)?,
     })
 }
 
@@ -824,6 +843,7 @@ pub struct EpisodeRow {
     pub downloaded_path: Option<String>,
     pub show_key: String,
     pub guid: Option<String>,
+    pub chapters_url: Option<String>,
 }
 
 fn column_names(conn: &Connection, table: &str) -> Result<Vec<String>> {
@@ -919,7 +939,8 @@ fn migrate(conn: &mut Connection) -> Result<()> {
             updated_at INTEGER,
             title_folded TEXT,
             artist_folded TEXT,
-            album_folded TEXT
+            album_folded TEXT,
+            chapters_url TEXT
         );
         CREATE TABLE IF NOT EXISTS charts (
             country TEXT PRIMARY KEY,
@@ -934,7 +955,7 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_episodes_title ON episodes(title);",
     )?;
 
-    for column in ["title_folded", "artist_folded", "album_folded"] {
+    for column in ["title_folded", "artist_folded", "album_folded", "chapters_url"] {
         add_column_if_missing(&tx, "episodes", column, "TEXT")?;
     }
 
