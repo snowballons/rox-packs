@@ -79,8 +79,10 @@ Only containers Rox can decode are accepted:
 - MP3, raw ADTS AAC
 - Ogg, including Opus
 - WAV, AIFF, CAF
-- MP4/M4A/M4B, Matroska
-- Unknown extensions with a generic MIME type are passed to Rox to sniff.
+- MP4/M4A/M4B/M4V/MOV, Matroska/WebM
+- Video files in these containers play as audio. Rox picks the audio track
+  and ignores the picture.
+- Unknown extensions, types, and video types are passed to Rox to sniff.
 
 FLAC, WMA, APE, WavPack, ALAC, and other unsupported containers are rejected
 with a clear error.

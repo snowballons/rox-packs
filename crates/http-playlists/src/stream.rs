@@ -106,7 +106,7 @@ pub fn container_hint(
         "aac" | "adts" => return Ok(Some("aac")),
         "ogg" | "oga" | "opus" => return Ok(Some("ogg")),
         "wav" => return Ok(Some("wav")),
-        "mp4" | "m4a" | "m4b" => return Ok(Some("mp4")),
+        "mp4" | "m4a" | "m4b" | "m4v" | "mov" => return Ok(Some("mp4")),
         "mkv" | "webm" => return Ok(Some("mkv")),
         "caf" => return Ok(Some("caf")),
         "aiff" | "aif" => return Ok(Some("aiff")),
@@ -129,8 +129,10 @@ pub fn container_hint(
         "audio/aac" | "audio/aacp" => Ok(Some("aac")),
         "audio/ogg" | "application/ogg" => Ok(Some("ogg")),
         "audio/wav" | "audio/x-wav" | "audio/wave" => Ok(Some("wav")),
-        "audio/mp4" | "video/mp4" | "audio/x-m4a" => Ok(Some("mp4")),
-        "video/x-matroska" | "audio/x-matroska" => Ok(Some("mkv")),
+        "audio/mp4" | "audio/x-m4a" | "video/mp4" | "video/x-m4v" | "video/quicktime" => {
+            Ok(Some("mp4"))
+        }
+        "audio/x-matroska" | "video/x-matroska" | "video/webm" => Ok(Some("mkv")),
         "audio/x-caf" => Ok(Some("caf")),
         "audio/aiff" | "audio/x-aiff" => Ok(Some("aiff")),
         "audio/flac" | "audio/x-flac" | "audio/x-ms-wma" | "audio/ape" | "audio/x-ape"
@@ -327,6 +329,9 @@ mod tests {
         assert_eq!(container_hint("https://x/a.caf", None), Ok(Some("caf")));
         assert_eq!(container_hint("https://x/a.aiff", None), Ok(Some("aiff")));
         assert_eq!(container_hint("https://x/a.aac", None), Ok(Some("aac")));
+        assert_eq!(container_hint("https://x/a.m4v", None), Ok(Some("mp4")));
+        assert_eq!(container_hint("https://x/a.MOV#t", None), Ok(Some("mp4")));
+        assert_eq!(container_hint("https://x/a.webm", None), Ok(Some("mkv")));
         assert_eq!(
             container_hint("https://x/stream", Some("audio/mpeg; charset=x")),
             Ok(Some("mp3"))
@@ -334,6 +339,22 @@ mod tests {
         assert_eq!(
             container_hint("https://x/stream", Some("audio/ogg")),
             Ok(Some("ogg"))
+        );
+        assert_eq!(
+            container_hint("https://x/stream", Some("video/x-m4v")),
+            Ok(Some("mp4"))
+        );
+        assert_eq!(
+            container_hint("https://x/stream", Some("video/quicktime")),
+            Ok(Some("mp4"))
+        );
+        assert_eq!(
+            container_hint("https://x/stream", Some("video/webm")),
+            Ok(Some("mkv"))
+        );
+        assert_eq!(
+            container_hint("https://x/stream", Some("video/unknown")),
+            Ok(None)
         );
         assert_eq!(
             container_hint("https://x/stream", Some("application/octet-stream")),
@@ -360,6 +381,30 @@ mod tests {
         assert_eq!(
             container_hint("https://x/a.bin", Some("audio/mpeg")),
             Ok(Some("mp3"))
+        );
+    }
+
+    #[test]
+    fn video_extensions_and_types_map_to_supported_containers() {
+        assert_eq!(container_hint("https://x/clip.m4v", None), Ok(Some("mp4")));
+        assert_eq!(container_hint("https://x/clip.mov", None), Ok(Some("mp4")));
+        assert_eq!(container_hint("https://x/clip.webm", None), Ok(Some("mkv")));
+        assert_eq!(
+            container_hint("https://x/noext", Some("video/mp4; codecs=avc1")),
+            Ok(Some("mp4"))
+        );
+        assert_eq!(
+            container_hint("https://x/noext", Some("video/quicktime")),
+            Ok(Some("mp4"))
+        );
+        assert_eq!(
+            container_hint("https://x/noext", Some("video/webm")),
+            Ok(Some("mkv"))
+        );
+        // Unknown video types go to rox to detect.
+        assert_eq!(
+            container_hint("https://x/noext", Some("video/x-msvideo")),
+            Ok(None)
         );
     }
 
