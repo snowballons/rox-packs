@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - "v*"
+      - "http-playlists-v*"
   workflow_dispatch:
 
 permissions:
@@ -17,7 +18,10 @@ jobs:
     name: Check version
     runs-on: ubuntu-24.04
     outputs:
+      plugin: ${{ steps.version.outputs.plugin }}
       version: ${{ steps.version.outputs.version }}
+      display: ${{ steps.version.outputs.display }}
+      matrix: ${{ steps.version.outputs.matrix }}
     steps:
       - uses: actions/checkout@v5
 
@@ -26,63 +30,68 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo_version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/podcast/Cargo.toml | head -n 1)
-          manifest_version=$(python3 -c "import json; print(json.load(open('plugins/podcast/plugin.json'))['version'])")
+          case "${GITHUB_REF_NAME:-}" in
+            http-playlists-v*)
+              plugin=http-playlists
+              tag_version="${GITHUB_REF_NAME#http-playlists-v}"
+              ;;
+            v*)
+              plugin=podcast
+              tag_version="${GITHUB_REF_NAME#v}"
+              ;;
+            *)
+              plugin=podcast
+              tag_version=""
+              ;;
+          esac
+          cargo_version=$(sed -n 's/^version = "\(.*\)"/\1/p' "crates/$plugin/Cargo.toml" | head -n 1)
+          manifest_version=$(python3 -c "import json, sys; print(json.load(open(sys.argv[1]))['version'])" "plugins/$plugin/plugin.json")
+          display=$(python3 -c "import json, sys; print(json.load(open(sys.argv[1]))['name'])" "plugins/$plugin/plugin.json")
           if [ "$cargo_version" != "$manifest_version" ]; then
             echo "Cargo.toml version $cargo_version does not match plugin.json version $manifest_version" >&2
             exit 1
           fi
-          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
-            tag_version="${GITHUB_REF_NAME#v}"
-            if [ "$tag_version" != "$cargo_version" ]; then
-              echo "Tag $GITHUB_REF_NAME does not match version $cargo_version" >&2
-              exit 1
-            fi
+          if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "$tag_version" != "$cargo_version" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match version $cargo_version for $plugin" >&2
+            exit 1
           fi
+          echo "plugin=$plugin" >> "$GITHUB_OUTPUT"
           echo "version=$cargo_version" >> "$GITHUB_OUTPUT"
+          echo "display=$display" >> "$GITHUB_OUTPUT"
+          matrix=$(PLUGIN="$plugin" python3 - <<'PY'
+          import json, os
+          p = os.environ["PLUGIN"]
+          targets = [
+              ("x86_64-unknown-linux-musl", "ubuntu-24.04", "cross", p, f"bin/{p}", f"{p}-linux-x86_64", "tar.gz"),
+              ("aarch64-unknown-linux-musl", "ubuntu-24.04", "cross", p, f"bin/{p}-linux-aarch64", f"{p}-linux-aarch64", "tar.gz"),
+              ("x86_64-pc-windows-msvc", "windows-2025", "cargo", f"{p}.exe", f"bin/{p}.exe", f"{p}-windows-x86_64", "zip"),
+              ("x86_64-apple-darwin", "macos-15-intel", "cargo", p, f"bin/{p}-macos-x86_64", f"{p}-macos-x86_64", "tar.gz"),
+              ("aarch64-apple-darwin", "macos-15", "cargo", p, f"bin/{p}-macos-aarch64", f"{p}-macos-aarch64", "tar.gz"),
+          ]
+          matrix = [
+              {
+                  "plugin": p,
+                  "target": target,
+                  "os": os_name,
+                  "tool": tool,
+                  "bin": binary,
+                  "dest": dest,
+                  "asset": asset,
+                  "archive": archive,
+              }
+              for target, os_name, tool, binary, dest, asset, archive in targets
+          ]
+          print(json.dumps({"include": matrix}))
+          PY
+          )
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
   build:
     name: Build ${{ matrix.asset }}
     needs: preflight
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-musl
-            os: ubuntu-24.04
-            tool: cross
-            bin: podcast
-            dest: bin/podcast
-            asset: podcast-linux-x86_64
-            archive: tar.gz
-          - target: aarch64-unknown-linux-musl
-            os: ubuntu-24.04
-            tool: cross
-            bin: podcast
-            dest: bin/podcast-linux-aarch64
-            asset: podcast-linux-aarch64
-            archive: tar.gz
-          - target: x86_64-pc-windows-msvc
-            os: windows-2025
-            tool: cargo
-            bin: podcast.exe
-            dest: bin/podcast.exe
-            asset: podcast-windows-x86_64
-            archive: zip
-          - target: x86_64-apple-darwin
-            os: macos-15-intel
-            tool: cargo
-            bin: podcast
-            dest: bin/podcast-macos-x86_64
-            asset: podcast-macos-x86_64
-            archive: tar.gz
-          - target: aarch64-apple-darwin
-            os: macos-15
-            tool: cargo
-            bin: podcast
-            dest: bin/podcast-macos-aarch64
-            asset: podcast-macos-aarch64
-            archive: tar.gz
+      matrix: ${{ fromJSON(needs.preflight.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
@@ -101,25 +110,25 @@ jobs:
 
       - name: Build with cross
         if: matrix.tool == 'cross'
-        run: cross build --release --locked --target ${{ matrix.target }} -p podcast
+        run: cross build --release --locked --target ${{ matrix.target }} -p ${{ matrix.plugin }}
 
       - name: Build with cargo
         if: matrix.tool == 'cargo'
-        run: cargo build --release --locked --target ${{ matrix.target }} -p podcast
+        run: cargo build --release --locked --target ${{ matrix.target }} -p ${{ matrix.plugin }}
 
       - name: Package plugin folder
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p dist/podcast/bin
-          cp plugins/podcast/plugin.json plugins/podcast/README.md plugins/podcast/icon.svg dist/podcast/
-          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/podcast/${{ matrix.dest }}"
-          chmod +x "dist/podcast/${{ matrix.dest }}"
+          mkdir -p "dist/${{ matrix.plugin }}/bin"
+          cp "plugins/${{ matrix.plugin }}/plugin.json" "plugins/${{ matrix.plugin }}/README.md" "plugins/${{ matrix.plugin }}/icon.svg" "dist/${{ matrix.plugin }}/"
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.plugin }}/${{ matrix.dest }}"
+          chmod +x "dist/${{ matrix.plugin }}/${{ matrix.dest }}"
           if [ "${{ matrix.archive }}" = "zip" ]; then
-            powershell -NoProfile -Command "Compress-Archive -Path 'dist/podcast' -DestinationPath '${{ matrix.asset }}.zip' -Force"
+            powershell -NoProfile -Command "Compress-Archive -Path 'dist/${{ matrix.plugin }}' -DestinationPath '${{ matrix.asset }}.zip' -Force"
             ls -l "${{ matrix.asset }}.zip"
           else
-            tar -czf "${{ matrix.asset }}.tar.gz" -C dist podcast
+            tar -czf "${{ matrix.asset }}.tar.gz" -C dist "${{ matrix.plugin }}"
             ls -l "${{ matrix.asset }}.tar.gz"
             tar -tzf "${{ matrix.asset }}.tar.gz"
           fi
@@ -139,7 +148,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: release
-          pattern: podcast-*
+          pattern: ${{ needs.preflight.outputs.plugin }}-*
           merge-multiple: true
 
       - name: List release files
@@ -148,7 +157,7 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
-          name: Podcast plugin ${{ needs.preflight.outputs.version }}
+          name: ${{ needs.preflight.outputs.display }} plugin ${{ needs.preflight.outputs.version }}
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |

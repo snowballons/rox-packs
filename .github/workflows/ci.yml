@@ -30,8 +30,10 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Validate plugin manifest
-        run: python3 -m json.tool plugins/podcast/plugin.json > /dev/null
+      - name: Validate plugin manifests
+        run: |
+          python3 -m json.tool plugins/podcast/plugin.json > /dev/null
+          python3 -m json.tool plugins/http-playlists/plugin.json > /dev/null
 
   test:
     name: Test (${{ matrix.os }})
@@ -61,10 +63,13 @@ jobs:
         run: cargo test --workspace --all-targets --locked
 
   linux-musl:
-    name: Build Linux musl (${{ matrix.target }})
+    name: Build Linux musl (${{ matrix.plugin }} ${{ matrix.target }})
     strategy:
       fail-fast: false
       matrix:
+        plugin:
+          - podcast
+          - http-playlists
         target:
           - x86_64-unknown-linux-musl
           - aarch64-unknown-linux-musl
@@ -76,9 +81,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          key: ${{ matrix.plugin }}-${{ matrix.target }}
 
       - uses: taiki-e/install-action@cross
 
       - name: Build static Linux binary
-        run: cross build --release --locked --target ${{ matrix.target }} -p podcast
+        run: cross build --release --locked --target ${{ matrix.target }} -p ${{ matrix.plugin }}
