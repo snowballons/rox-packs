@@ -409,6 +409,20 @@ fn link(state: &State, params: &Value) -> Result<Value, RpcFailure> {
 // ---------------------------------------------------------------------------
 // Actions
 
+fn action_items(params: &Value) -> Vec<String> {
+    params
+        .get("items")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn source_action(state: &State, params: &Value) -> Result<Value, RpcFailure> {
     let action = params
         .get("action")
@@ -417,10 +431,58 @@ fn source_action(state: &State, params: &Value) -> Result<Value, RpcFailure> {
     match action {
         "add_source" => add_source_action(state, params),
         "add_local_playlist" => add_local_playlist_action(state, params),
+        "remove" => remove_action(state, &action_items(params)),
         other => Err(RpcFailure::invalid_params(format!(
             "Unknown action: {other}"
         ))),
     }
+}
+
+fn remove_action(state: &State, items: &[String]) -> Result<Value, RpcFailure> {
+    if items.is_empty() {
+        return Err(RpcFailure::invalid_params("No items selected"));
+    }
+    let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+    let mut removed: Vec<String> = Vec::new();
+    for item in items {
+        let label = store
+            .find_source(item)
+            .map(|source| source.title.clone())
+            .or_else(|| store.find_track(item).map(|track| track.title.clone()))
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or_else(|| item.clone());
+        let mut touched = false;
+        if keys::is_playlist_id(item) {
+            if store.find_source(item).is_some_and(Source::is_playlist) {
+                store.remove_source(item);
+                touched = true;
+            }
+        } else if keys::is_track_key(item) {
+            if store
+                .find_source(item)
+                .is_some_and(|source| source.kind == SourceKind::File)
+            {
+                store.remove_source(item);
+                touched = true;
+            }
+            if store.remove_track_entries(item) > 0 {
+                touched = true;
+            }
+        }
+        if touched {
+            removed.push(label);
+        }
+    }
+    if removed.is_empty() {
+        return Ok(json!({ "message": "Nothing to remove" }));
+    }
+    store.save().map_err(storage)?;
+    let message = if removed.len() == 1 {
+        format!("Removed {}", removed[0])
+    } else {
+        format!("Removed {} items", removed.len())
+    };
+    Ok(json!({ "message": message }))
 }
 
 fn add_source_action(state: &State, params: &Value) -> Result<Value, RpcFailure> {
@@ -1587,6 +1649,15 @@ mod tests {
         assert!(failed.message.starts_with("Cannot read playlist:"));
         let kept = dispatch(&runtime, "source.browse", &json!({"node": node_id})).unwrap();
         assert_eq!(kept["entries"].as_array().unwrap().len(), 2);
+
+        let removed = dispatch(
+            &runtime,
+            "source.action",
+            &json!({"action": "remove", "items": [node_id]}),
+        )
+        .unwrap();
+        assert_eq!(removed, json!({"message": "Removed a.m3u"}));
+        assert!(root_entries(&runtime).is_empty());
     }
 
     #[test]
@@ -1650,6 +1721,86 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(none.message, "No .m3u files in Playlist Folder");
+    }
+
+    #[test]
+    fn remove_action_deletes_tracks_playlists_and_playlist_entries() {
+        let dir = TempDir::new();
+        let runtime = ready(&dir.0, json!(["node-kind"]));
+        let server = TestServer::start(|req| match req.target.as_str() {
+            "/direct.mp3" | "/other.mp3" => response_bytes(
+                "200 OK",
+                &[("Content-Type", "audio/mpeg")],
+                &[0u8; 10],
+            ),
+            "/list.m3u" => response(
+                "200 OK",
+                &[("Content-Type", "audio/x-mpegurl")],
+                "#EXTM3U\n#EXTINF:5,One\na.mp3\n#EXTINF:6,Two\nb.mp3\n",
+            ),
+            _ => response("404 Not Found", &[], ""),
+        });
+        let direct = server.url("/direct.mp3");
+        let other = server.url("/other.mp3");
+        let list = server.url("/list.m3u");
+        let direct_key = keys::track_key(&direct);
+        let other_key = keys::track_key(&other);
+        let node_id = keys::playlist_id(&list);
+        let one_key = keys::track_key(&server.url("/a.mp3"));
+        add_url(&runtime, &direct).unwrap();
+        add_url(&runtime, &other).unwrap();
+        add_url(&runtime, &list).unwrap();
+        assert_eq!(root_entries(&runtime).len(), 3);
+
+        // Remove one track from the playlist's stored copy.
+        let result = dispatch(
+            &runtime,
+            "source.action",
+            &json!({"action": "remove", "items": [one_key]}),
+        )
+        .unwrap();
+        assert_eq!(result, json!({"message": "Removed One"}));
+        let page = dispatch(&runtime, "source.browse", &json!({"node": node_id})).unwrap();
+        let tracks = page["entries"].as_array().unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0]["track"]["title"], "Two");
+
+        // Remove two direct tracks at once.
+        let result = dispatch(
+            &runtime,
+            "source.action",
+            &json!({"action": "remove", "items": [direct_key, other_key]}),
+        )
+        .unwrap();
+        assert_eq!(result, json!({"message": "Removed 2 items"}));
+
+        // Remove the whole playlist node.
+        let result = dispatch(
+            &runtime,
+            "source.action",
+            &json!({"action": "remove", "items": [node_id]}),
+        )
+        .unwrap();
+        assert_eq!(result, json!({"message": "Removed list.m3u"}));
+        assert!(root_entries(&runtime).is_empty());
+        let reloaded = Store::open(&dir.0).unwrap();
+        assert!(reloaded.sources().is_empty());
+
+        // Unknown items do nothing; an empty selection is an error.
+        let result = dispatch(
+            &runtime,
+            "source.action",
+            &json!({"action": "remove", "items": ["http:missing", "pl:missing"]}),
+        )
+        .unwrap();
+        assert_eq!(result, json!({"message": "Nothing to remove"}));
+        let empty = dispatch(
+            &runtime,
+            "source.action",
+            &json!({"action": "remove", "items": []}),
+        )
+        .unwrap_err();
+        assert_eq!(empty.code, wire::INVALID_PARAMS);
     }
 
     #[test]

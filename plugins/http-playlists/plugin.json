@@ -57,6 +57,11 @@
             },
             "required": ["file"]
           }
+        },
+        {
+          "id": "remove",
+          "label": "Remove",
+          "on": ["track", "node"]
         }
       ]
     },

@@ -172,6 +172,27 @@ impl Store {
         false
     }
 
+    /// Remove a source by id and return it when it was present.
+    pub fn remove_source(&mut self, id: &str) -> Option<Source> {
+        let index = self.sources.iter().position(|source| source.id == id)?;
+        Some(self.sources.remove(index))
+    }
+
+    /// Remove every playlist entry with the given track key.
+    /// Returns the number of entries removed.
+    pub fn remove_track_entries(&mut self, key: &str) -> usize {
+        let mut removed = 0;
+        for source in &mut self.sources {
+            if !source.is_playlist() {
+                continue;
+            }
+            let before = source.entries.len();
+            source.entries.retain(|entry| entry.key != key);
+            removed += before - source.entries.len();
+        }
+        removed
+    }
+
     /// Replace the entries of a playlist source. False when it is gone.
     pub fn replace_entries(&mut self, id: &str, entries: Vec<StoredEntry>) -> bool {
         let Some(source) = self.sources.iter_mut().find(|source| source.id == id) else {
@@ -340,6 +361,27 @@ mod tests {
         assert_eq!(track.track_no, 1);
         assert_eq!(track.duration_ms, 1000);
         assert!(store.find_track("http:missing").is_none());
+    }
+
+    #[test]
+    fn remove_source_and_track_entries() {
+        let dir = TempDir::new();
+        let mut store = Store::open(&dir.0).unwrap();
+        let mut playlist = playlist_source("pl:1", "https://example.com/list.m3u");
+        playlist.entries.push(StoredEntry {
+            key: crate::keys::track_key("https://example.com/b.mp3"),
+            url: "https://example.com/b.mp3".to_string(),
+            title: "B".to_string(),
+            duration_ms: 0,
+        });
+        store.upsert(playlist);
+        let key = crate::keys::track_key("https://example.com/a.mp3");
+        assert_eq!(store.remove_track_entries(&key), 1);
+        assert_eq!(store.sources()[0].entries.len(), 1);
+        assert_eq!(store.remove_track_entries(&key), 0);
+        assert_eq!(store.remove_source("pl:1").unwrap().title, "List");
+        assert!(store.find_source("pl:1").is_none());
+        assert!(store.remove_source("pl:1").is_none());
     }
 
     #[test]

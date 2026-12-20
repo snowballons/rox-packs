@@ -60,6 +60,10 @@ Add a source from the plugin's menu in Rox:
 - A playlist becomes a collection node. Its entries become tracks, and Rox
   refreshes it on sync.
 - Adding the same URL or local file again replaces the stored source.
+- **Remove** on the menu of a direct track or a playlist deletes that stored
+  source. **Remove** on a track inside a playlist removes that entry from the
+  stored copy. Sync reads the playlist again and can bring a playlist track
+  back. Edit a local `.m3u` file to remove its entries for good.
 - A playlist entry or direct track that Rox cannot decode shows an error.
 
 Use **Open in Browser** or **Copy Link** on a track or playlist to get its URL.
@@ -69,8 +73,8 @@ Use **Open in Browser** or **Copy Link** on a track or playlist to get its URL.
 All state lives under the `data_dir` Rox passes in `hello`, in
 `sources.json`. Local playlist sources store the file path and their entries
 there. The plugin reads the chosen Playlist Folder and writes nothing to it.
-The plugin never writes inside its own folder. Delete a source by editing
-`sources.json` while the plugin is off.
+The plugin never writes inside its own folder. Use **Remove** on a track or
+playlist to delete it, or edit `sources.json` while the plugin is off.
 
 ## Settings
 
