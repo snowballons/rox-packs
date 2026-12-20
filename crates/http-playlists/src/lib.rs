@@ -2,4 +2,7 @@
 
 pub mod handlers;
 pub mod http;
+pub mod keys;
+pub mod playlist;
+pub mod store;
 pub mod wire;
