@@ -1728,11 +1728,9 @@ mod tests {
         let dir = TempDir::new();
         let runtime = ready(&dir.0, json!(["node-kind"]));
         let server = TestServer::start(|req| match req.target.as_str() {
-            "/direct.mp3" | "/other.mp3" => response_bytes(
-                "200 OK",
-                &[("Content-Type", "audio/mpeg")],
-                &[0u8; 10],
-            ),
+            "/direct.mp3" | "/other.mp3" => {
+                response_bytes("200 OK", &[("Content-Type", "audio/mpeg")], &[0u8; 10])
+            }
             "/list.m3u" => response(
                 "200 OK",
                 &[("Content-Type", "audio/x-mpegurl")],
