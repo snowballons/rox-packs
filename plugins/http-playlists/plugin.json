@@ -1,0 +1,59 @@
+{
+  "id": "http-playlists",
+  "name": "HTTP & Playlists",
+  "version": "0.1.0",
+  "api": 1,
+  "entry": {
+    "native": {
+      "linux-x86_64": "bin/http-playlists",
+      "linux-aarch64": "bin/http-playlists-linux-aarch64",
+      "windows-x86_64": "bin/http-playlists.exe",
+      "macos-x86_64": "bin/http-playlists-macos-x86_64",
+      "macos-aarch64": "bin/http-playlists-macos-aarch64"
+    }
+  },
+  "meta": {
+    "author": "snowballons",
+    "description": "Play direct HTTP/HTTPS audio files and M3U playlists.",
+    "website": "https://rox.music/",
+    "license": "AGPL-3.0-only"
+  },
+  "capabilities": {
+    "source": {
+      "label": "HTTP & Playlists",
+      "icon": "icon.svg",
+      "scrobble": false,
+      "links": true,
+      "actions": [
+        {
+          "id": "add_source",
+          "label": "Add URL or Playlist",
+          "on": ["source"],
+          "params": {
+            "type": "object",
+            "properties": {
+              "url": {
+                "type": "string",
+                "title": "URL",
+                "description": "Direct HTTP/HTTPS audio link or M3U playlist link"
+              }
+            },
+            "required": ["url"]
+          }
+        }
+      ]
+    }
+  },
+  "programs": [],
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "user_agent": {
+        "type": "string",
+        "title": "User Agent",
+        "description": "HTTP User-Agent header sent for playlist and audio requests.",
+        "default": "RoxHttpPlaylistsPlugin/0.1.0 (+https://github.com/zealsprince/rox)"
+      }
+    }
+  }
+}

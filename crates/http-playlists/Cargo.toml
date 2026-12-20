@@ -1,0 +1,17 @@
+[package]
+name = "http-playlists"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+description = "Rox source plugin: direct HTTP audio files and M3U playlists."
+
+[[bin]]
+name = "http-playlists"
+path = "src/main.rs"
+
+[dependencies]
+rustls-native-certs = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+ureq = "3"

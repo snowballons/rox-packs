@@ -240,6 +240,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "http-playlists"
+version = "0.1.0"
+dependencies = [
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "sha2",
+ "ureq",
+]
+
+[[package]]
 name = "httparse"
 version = "1.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
