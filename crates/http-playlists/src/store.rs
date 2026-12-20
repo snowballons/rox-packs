@@ -17,6 +17,7 @@ pub const STORE_VERSION: u32 = 1;
 #[serde(rename_all = "lowercase")]
 pub enum SourceKind {
     Playlist,
+    Local,
     File,
 }
 
@@ -43,7 +44,11 @@ pub struct Source {
 
 impl Source {
     pub fn is_playlist(&self) -> bool {
-        self.kind == SourceKind::Playlist
+        matches!(self.kind, SourceKind::Playlist | SourceKind::Local)
+    }
+
+    pub fn is_local_playlist(&self) -> bool {
+        self.kind == SourceKind::Local
     }
 }
 
@@ -133,7 +138,7 @@ impl Store {
                         });
                     }
                 }
-                SourceKind::Playlist => {
+                SourceKind::Playlist | SourceKind::Local => {
                     for (index, entry) in source.entries.iter().enumerate() {
                         if entry.key == key {
                             return Some(TrackRef {
@@ -345,6 +350,32 @@ mod tests {
         assert!(store.replace_entries("pl:1", Vec::new()));
         assert!(store.sources()[0].entries.is_empty());
         assert!(!store.replace_entries("pl:missing", Vec::new()));
+    }
+
+    #[test]
+    fn local_playlist_round_trips_and_resolves_tracks() {
+        let dir = TempDir::new();
+        let mut store = Store::open(&dir.0).unwrap();
+        let local = Source {
+            id: crate::keys::local_playlist_id("/music/list.m3u"),
+            kind: SourceKind::Local,
+            url: "/music/list.m3u".to_string(),
+            title: "list.m3u".to_string(),
+            entries: playlist_source("pl:1", "https://example.com/x").entries,
+        };
+        let id = local.id.clone();
+        store.upsert(local);
+        store.save().unwrap();
+        let mut reloaded = Store::open(&dir.0).unwrap();
+        let source = reloaded.find_source(&id).unwrap();
+        assert_eq!(source.kind, SourceKind::Local);
+        assert!(source.is_playlist());
+        assert!(source.is_local_playlist());
+        let key = crate::keys::track_key("https://example.com/a.mp3");
+        let track = reloaded.find_track(&key).unwrap();
+        assert_eq!(track.album, "list.m3u");
+        assert!(reloaded.replace_entries(&id, Vec::new()));
+        assert!(reloaded.find_source(&id).unwrap().entries.is_empty());
     }
 
     #[test]

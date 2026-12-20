@@ -14,7 +14,7 @@
   },
   "meta": {
     "author": "snowballons",
-    "description": "Play direct HTTP/HTTPS audio files and M3U playlists.",
+    "description": "Play direct HTTP/HTTPS audio files, M3U playlists, and local M3U playlists.",
     "website": "https://rox.music/",
     "license": "AGPL-3.0-only"
   },
@@ -40,8 +40,29 @@
             },
             "required": ["url"]
           }
+        },
+        {
+          "id": "add_local_playlist",
+          "label": "Add Local Playlist",
+          "on": ["source"],
+          "params": {
+            "type": "object",
+            "properties": {
+              "file": {
+                "type": "string",
+                "title": "Playlist file",
+                "description": "M3U file in the Playlist Folder",
+                "format": "options"
+              }
+            },
+            "required": ["file"]
+          }
         }
       ]
+    },
+    "sandbox": {
+      "network": true,
+      "read": ["config:playlist_folder"]
     }
   },
   "programs": [],
@@ -53,6 +74,12 @@
         "title": "User Agent",
         "description": "HTTP User-Agent header sent for playlist and audio requests.",
         "default": "RoxHttpPlaylistsPlugin/0.1.0 (+https://github.com/zealsprince/rox)"
+      },
+      "playlist_folder": {
+        "type": "string",
+        "format": "folder",
+        "title": "Playlist Folder",
+        "description": "Folder with local .m3u files. Rox grants read access to this folder only."
       }
     }
   }

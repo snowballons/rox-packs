@@ -1,6 +1,6 @@
 //! Method handlers and process state.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,16 +21,20 @@ const MAX_USER_AGENT: usize = 256;
 pub const HTTP_TIMEOUT: Duration = Duration::from_secs(8);
 /// Bytes read from the start of a URL to decide playlist vs direct file.
 const PROBE_PREFIX_BYTES: usize = 4096;
+/// Most files one `source.options` answer lists.
+const MAX_LOCAL_OPTIONS: usize = 500;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     pub user_agent: String,
+    pub playlist_folder: Option<PathBuf>,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             user_agent: DEFAULT_USER_AGENT.to_string(),
+            playlist_folder: None,
         }
     }
 }
@@ -82,6 +86,7 @@ impl std::fmt::Debug for Runtime {
 #[derive(Clone)]
 struct State {
     features: Features,
+    config: Config,
     http: HttpClient,
     streams: Arc<Mutex<StreamRegistry>>,
     store: Arc<Mutex<Store>>,
@@ -98,6 +103,7 @@ fn state(runtime: &Mutex<Runtime>) -> Result<State, RpcFailure> {
         .ok_or_else(|| RpcFailure::failure("Plugin is not ready"))?;
     Ok(State {
         features: guard.features.clone(),
+        config: guard.config.clone(),
         http: guard.http.clone(),
         streams: Arc::clone(&guard.streams),
         store,
@@ -119,7 +125,16 @@ pub fn parse_config(config: &Value) -> Config {
         }
         user_agent.truncate(end);
     }
-    Config { user_agent }
+    let playlist_folder = config
+        .get("playlist_folder")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    Config {
+        user_agent,
+        playlist_folder,
+    }
 }
 
 fn storage(error: store::StoreError) -> RpcFailure {
@@ -209,11 +224,16 @@ fn host_of(url: &str) -> String {
 }
 
 fn playlist_node(state: &State, source: &Source) -> Value {
+    let subtitle = if source.is_local_playlist() {
+        "Local file".to_string()
+    } else {
+        host_of(&source.url)
+    };
     wire::node_entry(
         &state.features,
         &source.id,
         &source.title,
-        &host_of(&source.url),
+        &subtitle,
         true,
         Some("playlist"),
     )
@@ -278,7 +298,9 @@ fn browse(state: &State, params: &Value) -> Result<Value, RpcFailure> {
         let mut entries = Vec::new();
         for source in store.sources() {
             match source.kind {
-                SourceKind::Playlist => entries.push(playlist_node(state, source)),
+                SourceKind::Playlist | SourceKind::Local => {
+                    entries.push(playlist_node(state, source))
+                }
                 SourceKind::File => entries.push(file_track_value(source)),
             }
         }
@@ -329,7 +351,7 @@ fn search(state: &State, params: &Value) -> Result<Value, RpcFailure> {
     let mut entries = Vec::new();
     for source in store.sources() {
         match source.kind {
-            SourceKind::Playlist => {
+            SourceKind::Playlist | SourceKind::Local => {
                 if matches_terms(&terms, &source.title, &source.url) {
                     entries.push(playlist_node(state, source));
                 }
@@ -368,7 +390,7 @@ fn link(state: &State, params: &Value) -> Result<Value, RpcFailure> {
         let Some(source) = store.find_source(item) else {
             return Ok(Value::Null);
         };
-        if !source.is_playlist() {
+        if !source.is_playlist() || source.is_local_playlist() {
             return Ok(Value::Null);
         }
         let url = valid_web_link(&source.url)?;
@@ -394,6 +416,7 @@ fn source_action(state: &State, params: &Value) -> Result<Value, RpcFailure> {
         .ok_or_else(|| RpcFailure::invalid_params("action needs an action id"))?;
     match action {
         "add_source" => add_source_action(state, params),
+        "add_local_playlist" => add_local_playlist_action(state, params),
         other => Err(RpcFailure::invalid_params(format!(
             "Unknown action: {other}"
         ))),
@@ -475,6 +498,163 @@ fn add_source_action(state: &State, params: &Value) -> Result<Value, RpcFailure>
     save_source(state, source, &title)
 }
 
+fn local_playlist_folder(state: &State) -> Result<PathBuf, RpcFailure> {
+    state
+        .config
+        .playlist_folder
+        .clone()
+        .ok_or_else(|| RpcFailure::failure("Set Playlist Folder in plugin settings first"))
+}
+
+fn is_m3u_file_name(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("m3u") || ext.eq_ignore_ascii_case("m3u8"))
+}
+
+fn is_plain_file_name(name: &str) -> bool {
+    if name.is_empty() || name.contains(['/', '\\']) {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
+}
+
+fn list_local_playlists(folder: &Path) -> Result<Vec<String>, RpcFailure> {
+    let read = std::fs::read_dir(folder)
+        .map_err(|error| RpcFailure::failure(format!("Cannot read Playlist Folder: {error}")))?;
+    let mut names = Vec::new();
+    for entry in read.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !is_plain_file_name(&name) || !is_m3u_file_name(&name) {
+            continue;
+        }
+        let is_file = std::fs::metadata(entry.path())
+            .map(|meta| meta.is_file())
+            .unwrap_or(false);
+        if is_file {
+            names.push(name);
+        }
+    }
+    names.sort_by(|a, b| {
+        a.to_lowercase()
+            .cmp(&b.to_lowercase())
+            .then_with(|| a.cmp(b))
+    });
+    names.dedup();
+    if names.is_empty() {
+        return Err(RpcFailure::failure("No .m3u files in Playlist Folder"));
+    }
+    Ok(names)
+}
+
+fn resolve_local_playlist(state: &State, name: &str) -> Result<PathBuf, RpcFailure> {
+    let folder = local_playlist_folder(state)?;
+    if !is_plain_file_name(name) {
+        return Err(RpcFailure::invalid_params(format!(
+            "Invalid playlist file: {name}"
+        )));
+    }
+    if !is_m3u_file_name(name) {
+        return Err(RpcFailure::invalid_params(
+            "Playlist file must end in .m3u or .m3u8",
+        ));
+    }
+    let folder = std::fs::canonicalize(&folder)
+        .map_err(|error| RpcFailure::failure(format!("Cannot read Playlist Folder: {error}")))?;
+    let path = folder.join(name);
+    let path = std::fs::canonicalize(&path)
+        .map_err(|_| RpcFailure::failure(format!("Playlist file not found: {name}")))?;
+    if !path.starts_with(&folder) {
+        return Err(RpcFailure::failure(
+            "Playlist file is outside Playlist Folder",
+        ));
+    }
+    let meta = std::fs::metadata(&path)
+        .map_err(|error| RpcFailure::failure(format!("Cannot read playlist: {error}")))?;
+    if !meta.is_file() {
+        return Err(RpcFailure::failure(format!(
+            "Playlist file not found: {name}"
+        )));
+    }
+    Ok(path)
+}
+
+fn read_local_playlist_text(path: &Path) -> Result<String, RpcFailure> {
+    let meta = std::fs::metadata(path)
+        .map_err(|error| RpcFailure::failure(format!("Cannot read playlist: {error}")))?;
+    if meta.len() > MAX_PLAYLIST_BODY as u64 {
+        return Err(RpcFailure::failure("Playlist file is too large"));
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|error| RpcFailure::failure(format!("Cannot read playlist: {error}")))?;
+    if bytes.len() > MAX_PLAYLIST_BODY {
+        return Err(RpcFailure::failure("Playlist file is too large"));
+    }
+    Ok(String::from_utf8_lossy(&bytes).to_string())
+}
+
+fn parse_local_playlist(text: &str) -> Result<Vec<StoredEntry>, RpcFailure> {
+    let parsed = playlist::parse_m3u(text, "").map_err(|error| RpcFailure::failure(error.0))?;
+    Ok(store::stored_entries(&parsed))
+}
+
+fn add_local_playlist_action(state: &State, params: &Value) -> Result<Value, RpcFailure> {
+    let name = params
+        .get("params")
+        .and_then(|value| value.get("file"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| RpcFailure::invalid_params("Playlist file required"))?;
+    let path = resolve_local_playlist(state, name)?;
+    let text = read_local_playlist_text(&path)?;
+    let entries = parse_local_playlist(&text)?;
+    if entries.is_empty() {
+        return Err(RpcFailure::failure("No tracks found in playlist"));
+    }
+    let path_text = path.to_string_lossy().to_string();
+    let title = name.to_string();
+    let source = Source {
+        id: keys::local_playlist_id(&path_text),
+        kind: SourceKind::Local,
+        url: path_text,
+        title: title.clone(),
+        entries,
+    };
+    save_source(state, source, &title)
+}
+
+fn source_options(state: &State, params: &Value) -> Result<Value, RpcFailure> {
+    let action = params
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcFailure::invalid_params("options needs an action id"))?;
+    let field = params
+        .get("field")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcFailure::invalid_params("options needs a field name"))?;
+    if action != "add_local_playlist" || field != "file" {
+        return Err(RpcFailure::invalid_params(format!(
+            "Unknown options field: {action}/{field}"
+        )));
+    }
+    let folder = local_playlist_folder(state)?;
+    let names = list_local_playlists(&folder)?;
+    let options: Vec<Value> = names
+        .into_iter()
+        .take(MAX_LOCAL_OPTIONS)
+        .map(|name| json!({ "value": name, "label": name }))
+        .collect();
+    Ok(json!({ "options": options }))
+}
+
 fn save_source(state: &State, source: Source, title: &str) -> Result<Value, RpcFailure> {
     let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
     let replaced = store.upsert(source);
@@ -500,7 +680,7 @@ fn sync(state: &State, params: &Value) -> Result<Value, RpcFailure> {
     let stored_token = params.get("token").and_then(Value::as_str);
 
     if first {
-        let url = {
+        let (is_local, url) = {
             let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
             let source = store
                 .find_source(collection)
@@ -510,22 +690,27 @@ fn sync(state: &State, params: &Value) -> Result<Value, RpcFailure> {
                     "Unknown collection: {collection}"
                 )));
             }
-            source.url.clone()
+            (source.is_local_playlist(), source.url.clone())
         };
-        let full = state
-            .http
-            .get(&url, HTTP_TIMEOUT, MAX_PLAYLIST_BODY)
-            .map_err(|error| RpcFailure::failure(error.0))?;
-        if full.status != 200 {
-            return Err(RpcFailure::failure(format!(
-                "Upstream HTTP error: {}",
-                full.status
-            )));
-        }
-        let text = String::from_utf8_lossy(&full.body).to_string();
-        let parsed = playlist::parse_m3u(&text, &full.final_url)
-            .map_err(|error| RpcFailure::failure(error.0))?;
-        let entries = store::stored_entries(&parsed);
+        let entries = if is_local {
+            let text = read_local_playlist_text(Path::new(&url))?;
+            parse_local_playlist(&text)?
+        } else {
+            let full = state
+                .http
+                .get(&url, HTTP_TIMEOUT, MAX_PLAYLIST_BODY)
+                .map_err(|error| RpcFailure::failure(error.0))?;
+            if full.status != 200 {
+                return Err(RpcFailure::failure(format!(
+                    "Upstream HTTP error: {}",
+                    full.status
+                )));
+            }
+            let text = String::from_utf8_lossy(&full.body).to_string();
+            let parsed = playlist::parse_m3u(&text, &full.final_url)
+                .map_err(|error| RpcFailure::failure(error.0))?;
+            store::stored_entries(&parsed)
+        };
         let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         if !store.replace_entries(collection, entries) {
             return Err(RpcFailure::failure(format!(
@@ -694,6 +879,7 @@ pub fn dispatch(
         "source.close" => close(&state(runtime)?, params),
         "source.cover" => cover(&state(runtime)?, params),
         "source.link" => link(&state(runtime)?, params),
+        "source.options" => source_options(&state(runtime)?, params),
         "source.action" => source_action(&state(runtime)?, params),
         _ => Err(RpcFailure::method_not_found(method)),
     }
@@ -729,14 +915,14 @@ mod tests {
         }
     }
 
-    fn ready(dir: &std::path::Path, features: Value) -> Mutex<Runtime> {
+    fn ready_with_config(dir: &std::path::Path, features: Value, config: Value) -> Mutex<Runtime> {
         let runtime = Mutex::new(Runtime::default());
         dispatch(
             &runtime,
             "hello",
             &json!({
                 "api": 1,
-                "config": {"user_agent": "TestAgent/1.0"},
+                "config": config,
                 "data_dir": dir,
                 "platform": "linux-x86_64",
                 "locale": "en-CA",
@@ -745,6 +931,10 @@ mod tests {
         )
         .unwrap();
         runtime
+    }
+
+    fn ready(dir: &std::path::Path, features: Value) -> Mutex<Runtime> {
+        ready_with_config(dir, features, json!({"user_agent": "TestAgent/1.0"}))
     }
 
     fn add_url(runtime: &Mutex<Runtime>, url: &str) -> Result<Value, RpcFailure> {
@@ -818,6 +1008,15 @@ mod tests {
         assert_eq!(
             parse_config(&json!({"user_agent": long})).user_agent.len(),
             MAX_USER_AGENT
+        );
+        assert_eq!(parse_config(&json!({})).playlist_folder, None);
+        assert_eq!(
+            parse_config(&json!({"playlist_folder": "  "})).playlist_folder,
+            None
+        );
+        assert_eq!(
+            parse_config(&json!({"playlist_folder": " /music/lists "})).playlist_folder,
+            Some(PathBuf::from("/music/lists"))
         );
     }
 
@@ -1265,6 +1464,192 @@ mod tests {
         assert!(failure.message.starts_with("Unknown collection:"));
         let bad = dispatch(&runtime, "source.sync", &json!({"collection": "nope"})).unwrap_err();
         assert_eq!(bad.code, wire::INVALID_PARAMS);
+    }
+
+    #[test]
+    fn local_playlist_options_add_browse_link_sync_and_search() {
+        let dir = TempDir::new();
+        let folder = dir.0.join("lists");
+        std::fs::create_dir_all(folder.join("nested.m3u")).unwrap();
+        std::fs::write(
+            folder.join("B.m3u"),
+            "#EXTM3U\n#EXTINF:5,Bee\nhttps://example.com/bee.mp3\n",
+        )
+        .unwrap();
+        std::fs::write(
+            folder.join("a.m3u"),
+            "#EXTM3U\n#EXTINF:12,One\nhttps://example.com/one.mp3\n#EXTINF:3,Local\nsong.mp3\n#EXTINF:4,Other\nftp://x/y.mp3\n",
+        )
+        .unwrap();
+        std::fs::write(folder.join("notes.txt"), "not a playlist").unwrap();
+        let runtime = ready_with_config(
+            &dir.0,
+            json!(["node-kind"]),
+            json!({"user_agent": "TestAgent/1.0", "playlist_folder": folder}),
+        );
+
+        let options = dispatch(
+            &runtime,
+            "source.options",
+            &json!({"action": "add_local_playlist", "field": "file", "items": []}),
+        )
+        .unwrap();
+        assert_eq!(
+            options,
+            json!({"options": [
+                {"value": "a.m3u", "label": "a.m3u"},
+                {"value": "B.m3u", "label": "B.m3u"},
+            ]})
+        );
+        let bad_field = dispatch(
+            &runtime,
+            "source.options",
+            &json!({"action": "other", "field": "file"}),
+        )
+        .unwrap_err();
+        assert_eq!(bad_field.code, wire::INVALID_PARAMS);
+
+        let added = dispatch(
+            &runtime,
+            "source.action",
+            &json!({"action": "add_local_playlist", "params": {"file": "a.m3u"}}),
+        )
+        .unwrap();
+        assert_eq!(added, json!({"message": "Added a.m3u"}));
+
+        let entries = root_entries(&runtime);
+        assert_eq!(entries.len(), 1);
+        let node = &entries[0]["node"];
+        assert_eq!(node["title"], "a.m3u");
+        assert_eq!(node["subtitle"], "Local file");
+        assert_eq!(node["kind"], "playlist");
+        let path = std::fs::canonicalize(folder.join("a.m3u")).unwrap();
+        let path_text = path.to_string_lossy().to_string();
+        let node_id = keys::local_playlist_id(&path_text);
+        assert_eq!(node["id"], node_id);
+
+        let page = dispatch(&runtime, "source.browse", &json!({"node": node_id})).unwrap();
+        let tracks = page["entries"].as_array().unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0]["track"]["title"], "One");
+        assert_eq!(tracks[0]["track"]["album"], "a.m3u");
+        assert_eq!(tracks[0]["track"]["duration_ms"], 12_000);
+        let track_key = keys::track_key("https://example.com/one.mp3");
+        assert_eq!(tracks[0]["track"]["key"], track_key);
+
+        let node_link = dispatch(&runtime, "source.link", &json!({"item": node_id})).unwrap();
+        assert_eq!(node_link, Value::Null);
+        let track_link = dispatch(&runtime, "source.link", &json!({"item": track_key})).unwrap();
+        assert_eq!(track_link, json!({"url": "https://example.com/one.mp3"}));
+
+        let found = dispatch(&runtime, "source.search", &json!({"query": "one"})).unwrap();
+        assert_eq!(found["entries"].as_array().unwrap().len(), 1);
+
+        let again = dispatch(
+            &runtime,
+            "source.action",
+            &json!({"action": "add_local_playlist", "params": {"file": "a.m3u"}}),
+        )
+        .unwrap();
+        assert_eq!(again, json!({"message": "Updated a.m3u"}));
+        assert_eq!(root_entries(&runtime).len(), 1);
+
+        let synced = dispatch(&runtime, "source.sync", &json!({"collection": node_id})).unwrap();
+        assert_eq!(synced["tracks"].as_array().unwrap().len(), 1);
+        let token = synced["token"].as_str().unwrap().to_string();
+        let unchanged = dispatch(
+            &runtime,
+            "source.sync",
+            &json!({"collection": node_id, "token": token}),
+        )
+        .unwrap();
+        assert_eq!(unchanged["unchanged"], true);
+
+        std::fs::write(
+            folder.join("a.m3u"),
+            "#EXTM3U\n#EXTINF:12,One\nhttps://example.com/one.mp3\n#EXTINF:8,Two\nhttps://example.com/two.mp3\n",
+        )
+        .unwrap();
+        let refreshed = dispatch(
+            &runtime,
+            "source.sync",
+            &json!({"collection": node_id, "token": token}),
+        )
+        .unwrap();
+        assert_eq!(refreshed["unchanged"], false);
+        assert_eq!(refreshed["tracks"].as_array().unwrap().len(), 2);
+        assert_ne!(refreshed["token"].as_str().unwrap(), token);
+
+        // A removed file fails the refresh and keeps the stored entries.
+        std::fs::remove_file(folder.join("a.m3u")).unwrap();
+        let failed =
+            dispatch(&runtime, "source.sync", &json!({"collection": node_id})).unwrap_err();
+        assert!(failed.message.starts_with("Cannot read playlist:"));
+        let kept = dispatch(&runtime, "source.browse", &json!({"node": node_id})).unwrap();
+        assert_eq!(kept["entries"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn local_playlist_rejects_bad_files_and_unset_folder() {
+        let dir = TempDir::new();
+        let unset = ready(&dir.0, json!([]));
+        let missing_folder = dispatch(
+            &unset,
+            "source.options",
+            &json!({"action": "add_local_playlist", "field": "file"}),
+        )
+        .unwrap_err();
+        assert_eq!(
+            missing_folder.message,
+            "Set Playlist Folder in plugin settings first"
+        );
+
+        let folder = dir.0.join("lists");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("hls.m3u"), "#EXTM3U\n#EXT-X-VERSION:3\n").unwrap();
+        std::fs::write(folder.join("empty.m3u"), "#EXTM3U\n").unwrap();
+        let runtime = ready_with_config(
+            &dir.0,
+            json!([]),
+            json!({"user_agent": "TestAgent/1.0", "playlist_folder": folder}),
+        );
+        let add = |file: &str| {
+            dispatch(
+                &runtime,
+                "source.action",
+                &json!({"action": "add_local_playlist", "params": {"file": file}}),
+            )
+        };
+        let missing = add("").unwrap_err();
+        assert_eq!(missing.code, wire::INVALID_PARAMS);
+        for name in ["../x.m3u", "sub/x.m3u", "x.mp3"] {
+            assert_eq!(add(name).unwrap_err().code, wire::INVALID_PARAMS);
+        }
+        assert_eq!(
+            add("missing.m3u").unwrap_err().message,
+            "Playlist file not found: missing.m3u"
+        );
+        assert_eq!(add("hls.m3u").unwrap_err().message, "HLS not supported");
+        assert_eq!(
+            add("empty.m3u").unwrap_err().message,
+            "No tracks found in playlist"
+        );
+        assert!(root_entries(&runtime).is_empty());
+
+        let empty = dir.0.join("empty-folder");
+        std::fs::create_dir_all(&empty).unwrap();
+        let runtime = ready_with_config(
+            &dir.0,
+            json!([]),
+            json!({"user_agent": "TestAgent/1.0", "playlist_folder": empty}),
+        );
+        let none = dispatch(
+            &runtime,
+            "source.options",
+            &json!({"action": "add_local_playlist", "field": "file"}),
+        )
+        .unwrap_err();
+        assert_eq!(none.message, "No .m3u files in Playlist Folder");
     }
 
     #[test]

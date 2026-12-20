@@ -52,10 +52,14 @@ Add a source from the plugin's menu in Rox:
 
 - **Add URL or Playlist** with a direct HTTP/HTTPS audio link or an M3U
   playlist link.
+- **Add Local Playlist** with an `.m3u` or `.m3u8` file from the **Playlist
+  Folder** set in the plugin settings. The action lists the playlist files
+  in that folder. Local playlists keep HTTP and HTTPS entries and skip other
+  entries. Rox refreshes them from the file on sync.
 - A direct file becomes a track at the top level.
 - A playlist becomes a collection node. Its entries become tracks, and Rox
   refreshes it on sync.
-- Adding the same URL again replaces the stored source.
+- Adding the same URL or local file again replaces the stored source.
 - A playlist entry or direct track that Rox cannot decode shows an error.
 
 Use **Open in Browser** or **Copy Link** on a track or playlist to get its URL.
@@ -63,14 +67,17 @@ Use **Open in Browser** or **Copy Link** on a track or playlist to get its URL.
 ## Data
 
 All state lives under the `data_dir` Rox passes in `hello`, in
-`sources.json`. The plugin never writes inside its own folder. Delete a source
-by editing `sources.json` while the plugin is off.
+`sources.json`. Local playlist sources store the file path and their entries
+there. The plugin reads the chosen Playlist Folder and writes nothing to it.
+The plugin never writes inside its own folder. Delete a source by editing
+`sources.json` while the plugin is off.
 
 ## Settings
 
 | Setting | Description | Default |
 | --- | --- | --- |
 | User Agent | HTTP `User-Agent` header sent for playlist and audio requests | `RoxHttpPlaylistsPlugin/0.1.0 (+https://github.com/zealsprince/rox)` |
+| Playlist Folder | Folder with local `.m3u` files, picked with the folder browser | none |
 
 ## Supported containers
 
@@ -91,7 +98,8 @@ with a clear error.
 
 - No HLS or DASH. An M3U8 file with `#EXT-X-` tags is rejected as
   `HLS not supported`.
-- No local `.m3u` files in this version. URL sources only.
+- Local `.m3u` files come only from the Playlist Folder setting. The plugin
+  skips relative entries and non-HTTP entries in them.
 - No recursive playlists. An entry that is itself an M3U URL fails on play.
 - No transcoding. The plugin serves the original bytes.
 - Direct file durations are unknown unless `#EXTINF` gives one; Rox reads the

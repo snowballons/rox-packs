@@ -7,6 +7,7 @@
 use sha2::{Digest, Sha256};
 
 pub const PLAYLIST_PREFIX: &str = "pl:";
+pub const LOCAL_PLAYLIST_PREFIX: &str = "lp:";
 pub const TRACK_PREFIX: &str = "http:";
 
 /// First 24 hex characters of SHA-256 of the UTF-8 text.
@@ -24,14 +25,26 @@ pub fn playlist_id(url: &str) -> String {
     format!("{PLAYLIST_PREFIX}{}", short_hash(url.trim()))
 }
 
+/// Local playlist node id for a file path, trimmed of outer spaces only.
+pub fn local_playlist_id(path: &str) -> String {
+    format!("{LOCAL_PLAYLIST_PREFIX}{}", short_hash(path.trim()))
+}
+
 /// Track key for a URL, trimmed of outer spaces only.
 pub fn track_key(url: &str) -> String {
     format!("{TRACK_PREFIX}{}", short_hash(url.trim()))
 }
 
-/// True when `id` has the playlist node shape.
+/// True when `id` has a playlist node shape, remote or local.
 pub fn is_playlist_id(id: &str) -> bool {
     id.strip_prefix(PLAYLIST_PREFIX)
+        .or_else(|| id.strip_prefix(LOCAL_PLAYLIST_PREFIX))
+        .is_some_and(|rest| !rest.is_empty())
+}
+
+/// True when `id` has the local playlist node shape.
+pub fn is_local_playlist_id(id: &str) -> bool {
+    id.strip_prefix(LOCAL_PLAYLIST_PREFIX)
         .is_some_and(|rest| !rest.is_empty())
 }
 
@@ -112,10 +125,19 @@ mod tests {
     #[test]
     fn id_shape_checks() {
         assert!(is_playlist_id("pl:abc"));
+        assert!(is_playlist_id("lp:abc"));
         assert!(!is_playlist_id("http:abc"));
         assert!(!is_playlist_id("pl:"));
+        assert!(!is_playlist_id("lp:"));
+        assert!(is_local_playlist_id("lp:abc"));
+        assert!(!is_local_playlist_id("pl:abc"));
+        assert_eq!(
+            local_playlist_id("  /music/list.m3u  "),
+            local_playlist_id("/music/list.m3u")
+        );
         assert!(is_track_key("http:abc"));
         assert!(!is_track_key("pl:abc"));
+        assert!(!is_track_key("lp:abc"));
         assert!(!is_track_key("http:"));
     }
 }
