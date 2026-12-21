@@ -93,6 +93,9 @@
           "on": ["source"]
         }
       ]
+    },
+    "sandbox": {
+      "network": true
     }
   },
   "programs": [],
