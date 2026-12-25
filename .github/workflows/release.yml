@@ -65,11 +65,11 @@ jobs:
           import json, os
           p = os.environ["PLUGIN"]
           targets = [
-              ("x86_64-unknown-linux-musl", "ubuntu-24.04", "cross", p, f"bin/{p}", f"{p}-linux-x86_64", "tar.gz"),
-              ("aarch64-unknown-linux-musl", "ubuntu-24.04", "cross", p, f"bin/{p}-linux-aarch64", f"{p}-linux-aarch64", "tar.gz"),
-              ("x86_64-pc-windows-msvc", "windows-2025", "cargo", f"{p}.exe", f"bin/{p}.exe", f"{p}-windows-x86_64", "zip"),
-              ("x86_64-apple-darwin", "macos-15-intel", "cargo", p, f"bin/{p}-macos-x86_64", f"{p}-macos-x86_64", "tar.gz"),
-              ("aarch64-apple-darwin", "macos-15", "cargo", p, f"bin/{p}-macos-aarch64", f"{p}-macos-aarch64", "tar.gz"),
+              ("x86_64-unknown-linux-musl", "ubuntu-24.04", "cross", p, f"bin/{p}"),
+              ("aarch64-unknown-linux-musl", "ubuntu-24.04", "cross", p, f"bin/{p}-linux-aarch64"),
+              ("x86_64-pc-windows-msvc", "windows-2025", "cargo", f"{p}.exe", f"bin/{p}.exe"),
+              ("x86_64-apple-darwin", "macos-15-intel", "cargo", p, f"bin/{p}-macos-x86_64"),
+              ("aarch64-apple-darwin", "macos-15", "cargo", p, f"bin/{p}-macos-aarch64"),
           ]
           matrix = [
               {
@@ -79,10 +79,8 @@ jobs:
                   "tool": tool,
                   "bin": binary,
                   "dest": dest,
-                  "asset": asset,
-                  "archive": archive,
               }
-              for target, os_name, tool, binary, dest, asset, archive in targets
+              for target, os_name, tool, binary, dest in targets
           ]
           print(json.dumps({"include": matrix}))
           PY
@@ -90,7 +88,7 @@ jobs:
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
   build:
-    name: Build ${{ matrix.asset }}
+    name: Build ${{ matrix.plugin }} ${{ matrix.target }}
     needs: preflight
     strategy:
       fail-fast: false
@@ -119,34 +117,22 @@ jobs:
         if: matrix.tool == 'cargo'
         run: cargo build --release --locked --target ${{ matrix.target }} -p ${{ matrix.plugin }}
 
-      - name: Package plugin folder
+      - name: Stage native binary
         shell: bash
         run: |
           set -euo pipefail
-          id="${{ needs.preflight.outputs.id }}"
-          mkdir -p "dist/$id/bin"
-          cp "plugins/${{ matrix.plugin }}/plugin.json" "plugins/${{ matrix.plugin }}/README.md" "plugins/${{ matrix.plugin }}/icon.svg" "dist/$id/"
-          if [ -d "plugins/${{ matrix.plugin }}/previews" ]; then
-            cp -R "plugins/${{ matrix.plugin }}/previews" "dist/$id/"
-          fi
-          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/$id/${{ matrix.dest }}"
-          chmod +x "dist/$id/${{ matrix.dest }}"
-          if [ "${{ matrix.archive }}" = "zip" ]; then
-            powershell -NoProfile -Command "Compress-Archive -Path 'dist/$id' -DestinationPath '${{ matrix.asset }}.zip' -Force"
-            ls -l "${{ matrix.asset }}.zip"
-          else
-            tar -czf "${{ matrix.asset }}.tar.gz" -C dist "$id"
-            ls -l "${{ matrix.asset }}.tar.gz"
-            tar -tzf "${{ matrix.asset }}.tar.gz"
-          fi
+          mkdir -p "native/$(dirname "${{ matrix.dest }}")"
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "native/${{ matrix.dest }}"
+          chmod +x "native/${{ matrix.dest }}"
+          ls -l "native/${{ matrix.dest }}"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.asset }}
-          path: ${{ matrix.asset }}.${{ matrix.archive }}
+          name: ${{ matrix.plugin }}-${{ matrix.target }}
+          path: native
           if-no-files-found: error
 
-  roxp:
+  package:
     name: Package .roxp
     needs: [preflight, build]
     runs-on: ubuntu-24.04
@@ -155,7 +141,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          path: release
+          path: stage
           pattern: ${{ needs.preflight.outputs.plugin }}-*
           merge-multiple: true
 
@@ -165,22 +151,12 @@ jobs:
           set -euo pipefail
           id="${{ needs.preflight.outputs.id }}"
           plugin="${{ needs.preflight.outputs.plugin }}"
-          rm -rf stage
-          mkdir -p stage
-          for archive in release/*.tar.gz; do
-            tar -xzf "$archive" -C stage
-          done
-          for archive in release/*.zip; do
-            python3 - "$archive" stage <<'PY'
-          import sys, zipfile
-          with zipfile.ZipFile(sys.argv[1]) as archive:
-              archive.extractall(sys.argv[2])
-          PY
-          done
+          mkdir -p dist
+          cp "plugins/$plugin/plugin.json" "plugins/$plugin/README.md" "plugins/$plugin/icon.svg" stage/
           if [ -d "plugins/$plugin/previews" ]; then
-            cp -R "plugins/$plugin/previews" "stage/$id/"
+            cp -R "plugins/$plugin/previews" stage/previews
           fi
-          python3 - "$id" "stage/$id" "release/$id.roxp" <<'PY'
+          python3 - "$id" stage "dist/$id.roxp" <<'PY'
           import json, stat, sys, zipfile
           from pathlib import Path
 
@@ -206,36 +182,13 @@ jobs:
                   archive.writestr(info, path.read_bytes())
           print(f"packed {len(files)} files into {out} ({out.stat().st_size} bytes)")
           PY
-          python3 -m zipfile -l "release/$id.roxp"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ needs.preflight.outputs.plugin }}-roxp
-          path: release/${{ needs.preflight.outputs.id }}.roxp
-          if-no-files-found: error
-
-  release:
-    name: Publish GitHub Release
-    needs: [preflight, build, roxp]
-    if: github.ref_type == 'tag'
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: release
-          pattern: ${{ needs.preflight.outputs.plugin }}-*
-          merge-multiple: true
-
-      - name: List release files
-        run: ls -l release
+          python3 -m zipfile -l "dist/$id.roxp"
 
       - uses: softprops/action-gh-release@v2
+        if: github.ref_type == 'tag'
         with:
           tag_name: ${{ github.ref_name }}
           name: ${{ needs.preflight.outputs.display }} plugin ${{ needs.preflight.outputs.version }}
           generate_release_notes: true
           fail_on_unmatched_files: true
-          files: |
-            release/*.tar.gz
-            release/*.zip
-            release/*.roxp
+          files: dist/${{ needs.preflight.outputs.id }}.roxp

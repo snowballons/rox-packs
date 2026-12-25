@@ -4,33 +4,13 @@ Native source plugin for the Rox music player. It plays direct HTTP/HTTPS
 audio files and M3U playlists. The plugin hands rox container bytes, and rox
 decodes them with its own decoder.
 
-## Install from a release
+## Install
 
-1. Download `snowballons-http-playlists.roxp` from the GitHub Releases page
-   and install it in Rox with **Install** on the Plugins page, or from the
-   add-ons listing at <https://rox.snowballons.com>.
-2. Or download the archive for your platform:
+Download `snowballons-http-playlists.roxp` from the [GitHub Releases page](https://github.com/snowballons/rox-packs/releases) and install it in Rox with **Install** on the Plugins page, or from the add-ons listing at <https://rox.snowballons.com>.
 
-   | Platform | Archive | Binary in `bin/` |
-   | --- | --- | --- |
-   | Linux x86_64 | `http-playlists-linux-x86_64.tar.gz` | `http-playlists` |
-   | Linux aarch64 | `http-playlists-linux-aarch64.tar.gz` | `http-playlists-linux-aarch64` |
-   | Windows x86_64 | `http-playlists-windows-x86_64.zip` | `http-playlists.exe` |
-   | macOS x86_64 | `http-playlists-macos-x86_64.tar.gz` | `http-playlists-macos-x86_64` |
-   | macOS aarch64 | `http-playlists-macos-aarch64.tar.gz` | `http-playlists-macos-aarch64` |
-
-3. Extract the `snowballons-http-playlists` folder.
-4. Place it at the Rox plugin path for this OS:
-   - Linux: `~/.local/share/rox/plugins/snowballons-http-playlists`
-   - macOS: `~/Library/Application Support/rox/plugins/snowballons-http-playlists`
-   - Windows: `%APPDATA%\rox\plugins\snowballons-http-playlists`
-   - The folder name must match the manifest id `snowballons-http-playlists`.
-   - Keep the binary in `bin/` executable (`chmod +x` on Unix).
-5. In Rox: Settings > Plugins > switch the plugin on and approve the trust
-   card.
-
-The Linux builds are static musl binaries, so they also work inside the Flatpak
-sandbox.
+The package includes native builds for Linux x86_64/aarch64 (static musl),
+macOS x86_64/aarch64, and Windows x86_64. The Linux builds work inside the
+Flatpak sandbox.
 
 ## Build locally
 
@@ -43,12 +23,12 @@ From the `rox-packs` root:
 That runs `cargo build --release --offline` for the `http-playlists` crate and
 copies the binary to `plugins/http-playlists/bin/http-playlists`.
 
-GitHub Actions builds and publishes all five release archives and
+GitHub Actions builds all five native binaries and publishes
 `snowballons-http-playlists.roxp` from tags that start with
 `http-playlists-v` (for example `http-playlists-v0.1.0`). The tag must match
 the version in `crates/http-playlists/Cargo.toml` and
 `plugins/http-playlists/plugin.json`. Tags that start with `v` (for example
-`v2.0.1`) still release the podcast plugin.
+`v2.0.1`) release the podcast plugin.
 
 ## Use
 
