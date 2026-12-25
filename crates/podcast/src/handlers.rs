@@ -2619,7 +2619,7 @@ mod tests {
 
         assert_eq!(
             result,
-            json!({"name": "Podcasts", "version": "2.0.0", "api": 1})
+            json!({"name": "Podcasts", "version": env!("CARGO_PKG_VERSION"), "api": 1})
         );
 
         let state = runtime.lock().unwrap();

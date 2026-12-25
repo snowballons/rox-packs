@@ -6,7 +6,10 @@ decodes them with its own decoder.
 
 ## Install from a release
 
-1. Download the archive for your platform from the GitHub Releases page:
+1. Download `snowballons-http-playlists.roxp` from the GitHub Releases page
+   and install it in Rox with **Install** on the Plugins page, or from the
+   add-ons listing at <https://rox.snowballons.com>.
+2. Or download the archive for your platform:
 
    | Platform | Archive | Binary in `bin/` |
    | --- | --- | --- |
@@ -16,14 +19,14 @@ decodes them with its own decoder.
    | macOS x86_64 | `http-playlists-macos-x86_64.tar.gz` | `http-playlists-macos-x86_64` |
    | macOS aarch64 | `http-playlists-macos-aarch64.tar.gz` | `http-playlists-macos-aarch64` |
 
-2. Extract the `http-playlists` folder.
-3. Place it at the Rox plugin path for this OS:
-   - Linux: `~/.local/share/rox/plugins/http-playlists`
-   - macOS: `~/Library/Application Support/rox/plugins/http-playlists`
-   - Windows: `%APPDATA%\rox\plugins\http-playlists`
-   - The folder name must match the manifest id `http-playlists`.
+3. Extract the `snowballons-http-playlists` folder.
+4. Place it at the Rox plugin path for this OS:
+   - Linux: `~/.local/share/rox/plugins/snowballons-http-playlists`
+   - macOS: `~/Library/Application Support/rox/plugins/snowballons-http-playlists`
+   - Windows: `%APPDATA%\rox\plugins\snowballons-http-playlists`
+   - The folder name must match the manifest id `snowballons-http-playlists`.
    - Keep the binary in `bin/` executable (`chmod +x` on Unix).
-4. In Rox: Settings > Plugins > switch the plugin on and approve the trust
+5. In Rox: Settings > Plugins > switch the plugin on and approve the trust
    card.
 
 The Linux builds are static musl binaries, so they also work inside the Flatpak
@@ -40,11 +43,12 @@ From the `rox-packs` root:
 That runs `cargo build --release --offline` for the `http-playlists` crate and
 copies the binary to `plugins/http-playlists/bin/http-playlists`.
 
-GitHub Actions builds and publishes all five release archives from tags that
-start with `http-playlists-v` (for example `http-playlists-v0.1.0`). The tag
-must match the version in `crates/http-playlists/Cargo.toml` and
+GitHub Actions builds and publishes all five release archives and
+`snowballons-http-playlists.roxp` from tags that start with
+`http-playlists-v` (for example `http-playlists-v0.1.0`). The tag must match
+the version in `crates/http-playlists/Cargo.toml` and
 `plugins/http-playlists/plugin.json`. Tags that start with `v` (for example
-`v2.0.0`) still release the podcast plugin.
+`v2.0.1`) still release the podcast plugin.
 
 ## Use
 

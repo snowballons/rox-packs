@@ -1,7 +1,7 @@
 {
-  "id": "podcast",
+  "id": "snowballons-podcast",
   "name": "Podcasts",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "api": 1,
   "entry": {
     "native": {

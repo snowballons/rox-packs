@@ -50,7 +50,7 @@ fn hello_then_shutdown_over_stdio() {
     assert_eq!(value["id"], 1);
     assert_eq!(
         value["result"],
-        json!({"name": "Podcasts", "version": "2.0.0", "api": 1})
+        json!({"name": "Podcasts", "version": env!("CARGO_PKG_VERSION"), "api": 1})
     );
     assert!(value.get("error").is_none());
 

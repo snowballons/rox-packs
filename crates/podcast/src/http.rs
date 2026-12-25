@@ -10,7 +10,11 @@ use std::time::Duration;
 use ureq::tls::{Certificate, RootCerts, TlsConfig};
 use ureq::{Agent, Proxy};
 
-pub const USER_AGENT: &str = "RoxPodcastPlugin/2.0.0 (+https://github.com/zealsprince/rox)";
+pub const USER_AGENT: &str = concat!(
+    "RoxPodcastPlugin/",
+    env!("CARGO_PKG_VERSION"),
+    " (+https://github.com/zealsprince/rox)"
+);
 pub const MAX_REDIRECTS: u32 = 10;
 pub const MAX_BODY: usize = 32 << 20;
 
@@ -709,7 +713,7 @@ mod tests {
         let text = String::from_utf8(answer.body).unwrap();
         assert!(text.contains("etag=\"e1\""));
         assert!(text.contains("since=Mon"));
-        assert!(text.contains("RoxPodcastPlugin/2.0.0"));
+        assert!(text.contains(concat!("RoxPodcastPlugin/", env!("CARGO_PKG_VERSION"))));
     }
 
     #[test]
